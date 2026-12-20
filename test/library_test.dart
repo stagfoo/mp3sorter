@@ -51,7 +51,11 @@ void main() {
       expect(batchTargets(q, 0, (p) => p != '/a/2.mp3'), [2]);
     });
     test('stops at the folder boundary', () {
-      expect(batchTargets(q, 2, (_) => true), isEmpty);
+      expect(batchTargets(q, 3, (_) => true), isEmpty);
+    });
+    test('includes waiting tracks before the card', () {
+      expect(batchTargets(q, 2, (_) => true), [0, 1]);
+      expect(batchTargets(q, 1, (p) => p != '/a/1.mp3'), [2]);
     });
     test('out of range is empty', () {
       expect(batchTargets(q, 9, (_) => true), isEmpty);

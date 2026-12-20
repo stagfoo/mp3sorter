@@ -129,9 +129,11 @@ Future<CoverImage?> folderCover(String dir) async {
   }
 }
 
-/// The tracks a swipe-up batch applies to: the ones after [index] in the
-/// queue that are in the same folder, still waiting, and — when
-/// [sameAlbum] is given — on the same album as it.
+/// The tracks a swipe-up batch applies to: the others in the queue that are
+/// in the same folder as [index], still waiting, and — when [sameAlbum] is
+/// given — on the same album as it. Both directions: a waiting track before
+/// the card (one brought back by undo, say) is on the album too, and
+/// leaving it out made it turn up again after the batch.
 ///
 /// Without the album check, a card among the opened folder's loose files
 /// offered to give "the rest of the folder" its album: a hundred unrelated
@@ -146,8 +148,13 @@ List<int> batchTargets(
   if (index < 0 || index >= queue.length) return const [];
   final dir = dirOf(queue[index]);
   final out = <int>[];
-  for (var i = index + 1; i < queue.length; i++) {
-    if (dirOf(queue[i]) != dir) break; // the queue is grouped by folder
+  var start = index;
+  while (start > 0 && dirOf(queue[start - 1]) == dir) {
+    start--; // the queue is grouped by folder
+  }
+  for (var i = start; i < queue.length; i++) {
+    if (i == index) continue;
+    if (dirOf(queue[i]) != dir) break;
     if (!isPending(queue[i])) continue;
     if (sameAlbum != null && !sameAlbum(queue[i])) continue;
     out.add(i);

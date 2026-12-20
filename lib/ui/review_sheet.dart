@@ -139,7 +139,8 @@ class _AlbumReviewState extends State<_AlbumReview> {
                     final name = splitPath(c.path).$2;
                     final lines = [
                       for (final f in c.changed)
-                        '${fieldLabel(f)}: ${_show(fieldOf(c.before, f))} → ${_show(fieldOf(c.after, f))}',
+                        '${fieldLabel(f)}: ${_show(fieldOf(c.before, f))} → ${_show(fieldOf(c.after, f))}'
+                        '${c.respelled.containsKey(f) ? ' (same name, one spelling)' : ''}',
                       for (final e in c.conflicts.entries)
                         if (!c.changed.contains(e.key))
                           '${fieldLabel(e.key)} kept: ${e.value.$1} (not ${e.value.$2})',

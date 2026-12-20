@@ -7,13 +7,28 @@
 library;
 
 import 'evidence.dart';
+import 'fuzzy.dart';
 import 'tags.dart';
 
 const List<Field> kAlbumFields = [Field.album, Field.albumArtist, Field.year, Field.genre];
 
+/// Two spellings of one name: "Blurryface" and "blurryface", "Californication"
+/// and "Californication (Remastered)". Music apps group an album by its exact
+/// album and album artist text, so these split one album in two; a batch
+/// brings them to the card's spelling without asking (it is the same name).
+bool sameSpelling(Object? a, Object? b) =>
+    a is String && b is String && a != b && normaliseName(a).isNotEmpty &&
+    normaliseName(a) == normaliseName(b);
+
 /// What one track would get.
 class BatchChange {
-  BatchChange({required this.path, required this.before, required this.after, required this.conflicts});
+  BatchChange({
+    required this.path,
+    required this.before,
+    required this.after,
+    required this.conflicts,
+    this.respelled = const {},
+  });
 
   final String path;
   final TagSet before;
@@ -22,6 +37,10 @@ class BatchChange {
   /// Album fields where the track already has a different value:
   /// field → (what it has, what the batch would give it).
   final Map<Field, (Object, Object)> conflicts;
+
+  /// Fields brought to the card's spelling of the same name (see
+  /// [sameSpelling]): field → (old spelling, new spelling).
+  final Map<Field, (Object, Object)> respelled;
 
   /// Fields that would change.
   List<Field> get changed => [
@@ -35,11 +54,15 @@ class BatchChange {
 /// Plans the batch. [own] gives each target its own suggested fills
 /// (title, track number from the discography…), applied to empty fields
 /// only; [shared] is the album-level fields of the card being swiped.
+/// [artist] is the card's artist: a track with another spelling of it is
+/// brought into line, so the album sorts as one (a different artist, on a
+/// compilation, is left alone).
 List<BatchChange> planBatch({
   required TagSet shared,
   required Map<String, TagSet> current,
   Map<String, TagSet> own = const {},
   bool replaceDifferent = false,
+  String? artist,
 }) {
   final s = shared.normalised();
   final out = <BatchChange>[];
@@ -56,18 +79,28 @@ List<BatchChange> planBatch({
       }
     }
     final conflicts = <Field, (Object, Object)>{};
+    final respelled = <Field, (Object, Object)>{};
+    final a = after.artist;
+    if (artist != null && sameSpelling(a, artist)) {
+      after = withField(after, Field.artist, artist);
+      respelled[Field.artist] = (a!, artist);
+    }
     for (final f in kAlbumFields) {
       final want = fieldOf(s, f);
       if (want == null) continue;
       final have = fieldOf(before, f);
       if (have == null || fieldOf(after, f) == null) {
         after = withField(after, f, want);
+      } else if (sameSpelling(have, want)) {
+        after = withField(after, f, want);
+        respelled[f] = (have, want);
       } else if (have != want) {
         conflicts[f] = (have, want);
         if (replaceDifferent) after = withField(after, f, want);
       }
     }
-    out.add(BatchChange(path: e.key, before: before, after: after, conflicts: conflicts));
+    out.add(BatchChange(
+        path: e.key, before: before, after: after, conflicts: conflicts, respelled: respelled));
   }
   return out;
 }

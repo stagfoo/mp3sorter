@@ -67,4 +67,25 @@ void main() {
         shared: const TagSet(album: 'X'), current: {'a': const TagSet(album: 'X')});
     expect(plan.single.isNoop, isTrue);
   });
+
+  test('other spellings of the same name are brought into line', () {
+    final plan = planBatch(
+      shared: const TagSet(album: 'Blurryface', albumArtist: 'Twenty One Pilots'),
+      artist: 'Twenty One Pilots',
+      current: {
+        'a': const TagSet(album: 'blurryface', albumArtist: 'twenty one pilots', artist: 'twenty one pilots'),
+        'b': const TagSet(album: 'Vessel', artist: 'Halsey'),
+      },
+    );
+    final a = plan.firstWhere((c) => c.path == 'a');
+    expect(a.after.album, 'Blurryface');
+    expect(a.after.albumArtist, 'Twenty One Pilots');
+    expect(a.after.artist, 'Twenty One Pilots');
+    expect(a.respelled.keys, containsAll([Field.album, Field.albumArtist, Field.artist]));
+    expect(a.conflicts, isEmpty);
+    final b = plan.firstWhere((c) => c.path == 'b');
+    expect(b.after.album, 'Vessel', reason: 'a different album is a real difference');
+    expect(b.after.artist, 'Halsey', reason: 'a different artist is left alone');
+    expect(b.conflicts.keys, [Field.album]);
+  });
 }

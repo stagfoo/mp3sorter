@@ -134,6 +134,9 @@ TrackInfo readTrackInfo(String path, {bool withCover = true}) {
     var artist = m.artist;
     var albumArtist = m.albumArtist;
     var year = m.year?.year;
+    var title = m.title;
+    var album = m.album;
+    var trackNumber = m.trackNumber;
     // The library's generic reader fills "artist" from TPE2 (album artist)
     // before TPE1 (the track's artist), so a compilation reads as "Various
     // Artists" on every track. Read the raw frames for MP3 instead.
@@ -147,10 +150,27 @@ TrackInfo readTrackInfo(String path, {bool withCover = true}) {
       extras = id3Extras(_prefix(file, 4 << 20));
     } else if (isOgg(path)) {
       try {
-        extras = vorbisExtras(readOggComments(file.readAsBytesSync()).asMap());
+        final c = readOggComments(file.readAsBytesSync());
+        extras = vorbisExtras(c.asMap());
+        // The app writes Ogg comments with its own editor; read them with its
+        // own parser too wherever the library came back empty, so a field
+        // the library can't see (a spelling of the key, a "03 " it can't
+        // parse) neither hides a tag nor fails the check after a save.
+        title ??= c.first('TITLE');
+        artist ??= c.first('ARTIST');
+        album ??= c.first('ALBUM');
+        albumArtist ??=
+            c.first('ALBUMARTIST') ?? c.first('ALBUM ARTIST') ?? c.first('ALBUM_ARTIST');
+        year ??= _leadingInt(c.first('DATE') ?? c.first('YEAR'), digits: 4);
+        trackNumber ??= _leadingInt(c.first('TRACKNUMBER'));
       } on OggUnsupported {
         // Read by the library alone; not editable (see writeTagsAtomic).
       }
+    } else if (ext == '.wav') {
+      // The library writes ICRD as a bare year ("2001") but reads it with
+      // DateTime.tryParse, which wants a full date, so a year it just wrote
+      // reads back as null and every WAV save was refused. Read it here.
+      year ??= wavInfoYear(_prefix(file, 1 << 20));
     } else if (ext == '.flac') {
       final raw = readAllMetadata(file, getImage: false);
       if (raw is VorbisMetadata) {
@@ -167,11 +187,11 @@ TrackInfo readTrackInfo(String path, {bool withCover = true}) {
       path: path,
       tags: TagSet(
         artist: artist,
-        title: m.title,
-        album: m.album,
+        title: title,
+        album: album,
         albumArtist: albumArtist,
         year: year,
-        trackNumber: m.trackNumber,
+        trackNumber: trackNumber,
         genre: m.genres.isEmpty ? null : m.genres.first,
       ).normalised(),
       coverCount: m.pictures.length,
@@ -181,12 +201,88 @@ TrackInfo readTrackInfo(String path, {bool withCover = true}) {
       coverKey: coverKey,
     );
   } catch (e) {
+    if (isOgg(path)) {
+      final own = _readOggOwn(file);
+      if (own != null) return own;
+    }
     return TrackInfo(
       path: path,
       tags: TagSet.empty,
       coverCount: 0,
       readError: '$e',
     );
+  }
+}
+
+/// An Ogg file the library could not read, read with the app's own comment
+/// parser (the one its Ogg writer uses), or null if that fails too. No
+/// duration: the length check after a write is skipped when either side
+/// lacks one.
+TrackInfo? _readOggOwn(File file) {
+  try {
+    final c = readOggComments(file.readAsBytesSync());
+    final pictures =
+        c.comments.where((l) => l.toUpperCase().startsWith('METADATA_BLOCK_PICTURE=')).length;
+    return TrackInfo(
+      path: file.path,
+      tags: TagSet(
+        title: c.first('TITLE'),
+        artist: c.first('ARTIST'),
+        album: c.first('ALBUM'),
+        albumArtist:
+            c.first('ALBUMARTIST') ?? c.first('ALBUM ARTIST') ?? c.first('ALBUM_ARTIST'),
+        year: _leadingInt(c.first('DATE') ?? c.first('YEAR'), digits: 4),
+        trackNumber: _leadingInt(c.first('TRACKNUMBER')),
+        genre: c.first('GENRE'),
+      ).normalised(),
+      coverCount: pictures,
+      extras: vorbisExtras(c.asMap()),
+    );
+  } catch (_) {
+    return null;
+  }
+}
+
+/// The number a tag value starts with: "3", " 03/12" → 3; "2001-05" → 2001
+/// with [digits] 4. Null for "A1", "", null.
+int? _leadingInt(String? v, {int? digits}) {
+  if (v == null) return null;
+  final m = RegExp(digits == null ? r'^\s*(\d+)' : '^\\s*(\\d{$digits})').firstMatch(v);
+  final n = m == null ? null : int.tryParse(m.group(1)!);
+  return n == null || n == 0 && digits == null ? null : n;
+}
+
+/// What the file at [path] really holds for [label]'s field, for the error
+/// message when a write's check fails: the next report then says whether the
+/// value was written under another key, in a form the reader can't parse, or
+/// not at all.
+String rawFieldDump(String path, String label) {
+  const keys = {
+    'title': ['TITLE', 'TIT2'],
+    'artist': ['ARTIST', 'TPE1'],
+    'album': ['ALBUM', 'TALB'],
+    'year': ['DATE', 'YEAR', 'TDRC', 'TYER'],
+    'track': ['TRACKNUMBER', 'TRACK', 'TRCK'],
+  };
+  final want = keys[label] ?? const <String>[];
+  final f = File(path);
+  try {
+    if (isOgg(path)) {
+      final c = readOggComments(f.readAsBytesSync());
+      final hits = [
+        for (final line in c.comments)
+          if (want.any((k) => line.toUpperCase().startsWith('$k=')) ||
+              line.toUpperCase().contains(label.toUpperCase()))
+            line.length > 40 ? '${line.substring(0, 40)}…' : line
+      ];
+      return '${c.codec.name}, ${c.comments.length} comments; '
+          '${hits.isEmpty ? 'no $label comment' : hits.join(', ')}';
+    }
+    final head = _prefix(f, 1 << 16);
+    final tag = hasId3v2(head) ? 'ID3v2.${head[3]}' : 'no ID3v2';
+    return '${extensionOf(path)}, $tag, ${f.lengthSync()} bytes';
+  } catch (e) {
+    return 'unreadable: $e';
   }
 }
 
@@ -472,8 +568,16 @@ WriteResult writeTagsAtomic(String path, TagSet tags, {CoverImage? cover}) {
           }
         });
       },
-      (tmp) => _verify(before, readTrackInfo(tmp.path, withCover: false), change,
-          expectedCovers: expectedCovers, exactCovers: false),
+      (tmp) {
+        try {
+          _verify(before, readTrackInfo(tmp.path, withCover: false), change,
+              expectedCovers: expectedCovers, exactCovers: false);
+        } on StateError catch (e) {
+          final label = RegExp(r'^(\w+) did not stick').firstMatch(e.message)?.group(1);
+          if (label == null) rethrow;
+          throw StateError('${e.message} [${rawFieldDump(tmp.path, label)}]');
+        }
+      },
     );
     return WriteResult.ok(
       before: before.tags,
@@ -555,4 +659,41 @@ int cleanStaleTemps(String dir) {
     }
   } catch (_) {}
   return removed;
+}
+
+/// The year from a WAV's LIST/INFO ICRD chunk ("2001", "2001-05-03"…), or
+/// null. Walks the top-level RIFF chunks in [head]; a chunk past its end is
+/// simply not seen.
+int? wavInfoYear(Uint8List head) {
+  if (head.length < 12 ||
+      String.fromCharCodes(head, 0, 4) != 'RIFF' ||
+      String.fromCharCodes(head, 8, 12) != 'WAVE') {
+    return null;
+  }
+  int u32(int o) =>
+      head[o] | head[o + 1] << 8 | head[o + 2] << 16 | head[o + 3] << 24;
+  var o = 12;
+  while (o + 8 <= head.length) {
+    final id = String.fromCharCodes(head, o, o + 4);
+    final size = u32(o + 4);
+    final body = o + 8;
+    if (id == 'LIST' &&
+        body + 4 <= head.length &&
+        String.fromCharCodes(head, body, body + 4) == 'INFO') {
+      var i = body + 4;
+      final end = (body + size).clamp(0, head.length);
+      while (i + 8 <= end) {
+        final sub = String.fromCharCodes(head, i, i + 4);
+        final n = u32(i + 4);
+        if (sub == 'ICRD' && i + 8 + n <= end) {
+          final text = String.fromCharCodes(head, i + 8, i + 8 + n);
+          final m = RegExp(r'(1[89]|20)\d\d').firstMatch(text);
+          return m == null ? null : int.parse(m.group(0)!);
+        }
+        i += 8 + n + (n.isOdd ? 1 : 0);
+      }
+    }
+    o = body + size + (size.isOdd ? 1 : 0);
+  }
+  return null;
 }
