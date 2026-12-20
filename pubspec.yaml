@@ -41,7 +41,7 @@ dependencies:
   stagfoo_design:
     git:
       url: git@github.com:stagfoo/stagfoo-design.git
-      ref: tk/mp3sorter-shelf
+      ref: 0f998a7
   # Pinned to the version the previous release shipped with and built cleanly
   # on this toolchain, rather than ^-ranged into an untested major.
   file_picker: 13.1.0
