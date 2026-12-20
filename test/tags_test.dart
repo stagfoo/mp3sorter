@@ -49,7 +49,9 @@ void main() {
     expect(extensionOf('/a/b.MP3'), '.mp3');
     expect(extensionOf('/a.b/c'), '');
     expect(extensionOf('/a/.hidden'), '');
-    expect(canWrite('/x.opus'), isFalse);
+    expect(canWrite('/x.opus'), isTrue);
+    expect(canWrite('/x.ogg'), isTrue);
+    expect(canWrite('/x.aac'), isFalse);
     expect(isAudioFile('/x.opus'), isTrue);
     expect(canWrite('/x.flac'), isTrue);
   });
