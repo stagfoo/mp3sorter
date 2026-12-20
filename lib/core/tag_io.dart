@@ -24,7 +24,9 @@ import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 // ignore: implementation_imports
 import 'package:audio_metadata_reader/src/metadata/base.dart';
 
+import 'extras.dart';
 import 'id3.dart';
+import 'ogg.dart';
 import 'tags.dart';
 
 /// Extensions this app will try to read.
@@ -40,16 +42,20 @@ const Set<String> kAudioExtensions = {
   '.wav',
 };
 
-/// Extensions the tag library can write. Ogg/Opus can be read but not
-/// written; those cards say so instead of pretending.
+/// Extensions this app writes: MP3 and Ogg (Opus, Vorbis) with its own
+/// frame/comment-preserving editors, the rest through the tag library.
 const Set<String> kWritableExtensions = {
   '.mp3',
+  '.ogg',
+  '.opus',
   '.flac',
   '.m4a',
   '.mp4',
   '.m4b',
   '.wav',
 };
+
+bool isOgg(String path) => const {'.ogg', '.opus'}.contains(extensionOf(path));
 
 String extensionOf(String path) {
   final slash = path.lastIndexOf(RegExp(r'[\\/]'));
@@ -77,11 +83,21 @@ class TrackInfo {
     this.cover,
     this.durationSeconds,
     this.readError,
+    this.extras = const {},
+    this.coverKey,
   });
 
   final String path;
   final TagSet tags;
   final int coverCount;
+
+  /// Tags read for context but never edited: MusicBrainz ids, ISRC,
+  /// comments, a video description (see extras.dart for the keys).
+  final Map<String, String> extras;
+
+  /// A hash of the front cover's bytes: tracks with the same key carry the
+  /// same picture, which usually means the same album.
+  final String? coverKey;
 
   /// The front cover (or first picture), when asked for.
   final CoverImage? cover;
@@ -103,13 +119,17 @@ TrackInfo readTrackInfo(String path, {bool withCover = true}) {
   try {
     final m = readMetadata(file, getImage: true);
     CoverImage? cover;
-    if (withCover && m.pictures.isNotEmpty) {
+    String? coverKey;
+    if (m.pictures.isNotEmpty) {
       final p = m.pictures.firstWhere(
         (p) => p.pictureType == PictureType.coverFront,
         orElse: () => m.pictures.first,
       );
-      cover = CoverImage(p.bytes, p.mimetype);
+      if (withCover) cover = CoverImage(p.bytes, p.mimetype);
+      coverKey = bytesKey(p.bytes);
     }
+    var extras = const <String, String>{};
+    final ext = extensionOf(path);
 
     var artist = m.artist;
     var albumArtist = m.albumArtist;
@@ -117,12 +137,29 @@ TrackInfo readTrackInfo(String path, {bool withCover = true}) {
     // The library's generic reader fills "artist" from TPE2 (album artist)
     // before TPE1 (the track's artist), so a compilation reads as "Various
     // Artists" on every track. Read the raw frames for MP3 instead.
-    if (extensionOf(path) == '.mp3') {
+    if (ext == '.mp3') {
       final raw = readAllMetadata(file, getImage: false);
       if (raw is Mp3Metadata) {
         artist = raw.leadPerformer ?? raw.originalArtist ?? raw.bandOrOrchestra;
         albumArtist = raw.bandOrOrchestra;
         year = raw.year ?? raw.originalReleaseYear;
+      }
+      extras = id3Extras(_prefix(file, 4 << 20));
+    } else if (isOgg(path)) {
+      try {
+        extras = vorbisExtras(readOggComments(file.readAsBytesSync()).asMap());
+      } on OggUnsupported {
+        // Read by the library alone; not editable (see writeTagsAtomic).
+      }
+    } else if (ext == '.flac') {
+      final raw = readAllMetadata(file, getImage: false);
+      if (raw is VorbisMetadata) {
+        extras = vorbisExtras({
+          ...raw.unknowns,
+          if (raw.isrc.isNotEmpty) kIsrc: raw.isrc.first,
+          if (raw.comment.isNotEmpty) kComment: raw.comment.first,
+          if (raw.description.isNotEmpty) kDescription: raw.description.first,
+        });
       }
     }
 
@@ -140,6 +177,8 @@ TrackInfo readTrackInfo(String path, {bool withCover = true}) {
       coverCount: m.pictures.length,
       cover: cover,
       durationSeconds: m.duration?.inSeconds,
+      extras: extras,
+      coverKey: coverKey,
     );
   } catch (e) {
     return TrackInfo(
@@ -149,6 +188,26 @@ TrackInfo readTrackInfo(String path, {bool withCover = true}) {
       readError: '$e',
     );
   }
+}
+
+Uint8List _prefix(File f, int max) {
+  final raf = f.openSync();
+  try {
+    final n = raf.lengthSync();
+    return raf.readSync(n < max ? n : max);
+  } finally {
+    raf.closeSync();
+  }
+}
+
+/// A short, stable key for some bytes (64-bit FNV-1a, hex).
+String bytesKey(Uint8List b) {
+  var h = 0xcbf29ce484222325;
+  for (var i = 0; i < b.length; i++) {
+    h ^= b[i];
+    h = h * 0x100000001b3;
+  }
+  return h.toUnsigned(64).toRadixString(16);
 }
 
 /// What a write did.
@@ -170,8 +229,8 @@ class WriteResult {
   final int coversBefore;
 
   /// For an MP3: the original ID3v2 block, byte for byte (empty if the file
-  /// had none). Undo puts exactly this back, so it restores frames this app
-  /// never even looked at.
+  /// had none). For Ogg: the original header pages. Undo puts exactly this
+  /// back, so it restores frames and comments this app never looked at.
   final Uint8List? originalTagBlock;
 
   /// True when there was nothing to change, so the file was not touched.
@@ -325,6 +384,7 @@ WriteResult writeTagsAtomic(String path, TagSet tags, {CoverImage? cover}) {
   }
 
   final isMp3 = extensionOf(path) == '.mp3';
+  final ogg = isOgg(path);
   final before = readTrackInfo(path, withCover: false);
   if (before.readError != null && !isMp3) {
     // Writing into a file whose tags could not be parsed risks rewriting a
@@ -370,6 +430,32 @@ WriteResult writeTagsAtomic(String path, TagSet tags, {CoverImage? cover}) {
         // library, which rebuilds the tag; the undo block still holds the
         // original, so undo is still exact.
         undoBlock = original.sublist(0, _tagLengthLoose(original));
+      }
+    } else if (ogg) {
+      final original = src.readAsBytesSync();
+      try {
+        undoBlock = originalOggHeaderPages(original);
+        newBytes = editOggBytes(
+          original,
+          OggEdit(
+            title: change.title,
+            artist: change.artist,
+            album: change.album,
+            albumArtist: change.albumArtist,
+            year: change.year,
+            trackNumber: change.trackNumber,
+            genre: change.genre,
+            cover: addCover ? cover.bytes : null,
+            coverMime: addCover ? cover.mimeType : null,
+          ),
+        );
+        viaId3 = true; // written by our own editor; the library only checks
+      } on OggUnsupported catch (e) {
+        // Chained streams, Ogg FLAC, a damaged header: the library has no
+        // Ogg writer to fall back on, so refuse rather than half-write.
+        return WriteResult.failed("this Ogg file can't be edited safely "
+            '(${e.reason}) — nothing was changed',
+            before: before.tags, coversBefore: before.coverCount);
       }
     }
 
@@ -427,7 +513,9 @@ WriteResult undoWrite(
   try {
     if (originalTagBlock != null) {
       final current = src.readAsBytesSync();
-      final restored = replaceTagBlock(current, originalTagBlock);
+      final restored = isOgg(path)
+          ? restoreOggHeaderPages(current, originalTagBlock)
+          : replaceTagBlock(current, originalTagBlock);
       _commit(path, restored, (_) {}, (tmp) {
         final after = readTrackInfo(tmp.path, withCover: false);
         _verify(now, after, before.normalised(),

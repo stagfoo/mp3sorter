@@ -146,4 +146,52 @@ void main() {
     final info = readTrackInfo(path);
     expect(info.tags, TagSet.empty);
   });
+
+  group('Opus', () {
+    test('writes only the changed fields, adds a missing cover, and undo is exact', () {
+      final orig = File('test/fixtures/tiny.opus').readAsBytesSync();
+      final path = put('w.opus', orig);
+      final r = writeTagsAtomic(
+        path,
+        const TagSet(title: 'Woman', artist: 'Wolfmother', album: 'Wolfmother', year: 2005, trackNumber: 4),
+        cover: CoverImage(jpeg, 'image/jpeg'),
+      );
+      expect(r.ok, isTrue, reason: r.error);
+      final info = readTrackInfo(path);
+      expect(info.tags.album, 'Wolfmother');
+      expect(info.tags.trackNumber, 4);
+      expect(info.coverCount, 1);
+      expect(info.extras['DESCRIPTION'], contains('Provided to YouTube'));
+      expect(info.extras['REPLAYGAIN_TRACK_GAIN'], '-3.2 dB');
+
+      final u = undoWrite(path,
+          originalTagBlock: r.originalTagBlock, before: r.before!, coversBefore: r.coversBefore);
+      expect(u.ok, isTrue, reason: u.error);
+      expect(File(path).readAsBytesSync(), orig);
+    });
+
+    test('a damaged Ogg header is refused and the file kept', () {
+      final orig = File('test/fixtures/tiny.opus').readAsBytesSync();
+      final broken = Uint8List.fromList(orig.sublist(0, 200)); // cut inside the headers
+      final path = put('b.opus', broken);
+      final r = writeTagsAtomic(path, const TagSet(title: 'T'));
+      expect(r.ok, isFalse);
+      expect(File(path).readAsBytesSync(), broken);
+    });
+  });
+
+  test('MusicBrainz ids and the ISRC are read from ID3 frames', () {
+    List<int> txxx(String d, String v) => [0, ...latin1.encode(d), 0, ...latin1.encode(v)];
+    final tag = v23([
+      frame3('TIT2', [0, ...latin1.encode('T')]),
+      frame3('TXXX', txxx('MusicBrainz Album Id', '8e80e7e8-927e-4c5c-988f-abba78520932')),
+      frame3('UFID', [...latin1.encode('http://musicbrainz.org'), 0, ...latin1.encode('rec-id')]),
+      frame3('TSRC', [0, ...latin1.encode('USAT21001234')]),
+    ]);
+    final path = put('ids.mp3', Uint8List.fromList([...tag, ...mpegFrames(20)]));
+    final info = readTrackInfo(path);
+    expect(info.extras['MUSICBRAINZ_ALBUMID'], '8e80e7e8-927e-4c5c-988f-abba78520932');
+    expect(info.extras['MUSICBRAINZ_TRACKID'], 'rec-id');
+    expect(info.extras['ISRC'], 'USAT21001234');
+  });
 }
