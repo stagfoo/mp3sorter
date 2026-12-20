@@ -204,12 +204,15 @@ class JsonClient {
       } catch (_) {
         return (LookupStatus.offline, null);
       }
-      if (r.ok) {
+      // MusicBrainz sometimes says "busy" with a 200 and a JSON error body;
+      // caching that would make one bad minute permanent.
+      final busy = r.ok && r.text.trimLeft().startsWith('{"error"');
+      if (r.ok && !busy) {
         final body = r.text;
         cache.put(key, body);
         return (LookupStatus.ok, body);
       }
-      if (r.transient) {
+      if (r.transient || busy) {
         if (attempt == 0) {
           await Future<void>.delayed(const Duration(seconds: 3));
           continue;
