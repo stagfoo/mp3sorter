@@ -619,7 +619,7 @@ class _SwipeScreenState extends State<SwipeScreen> {
                 maxLines: 1, overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontWeight: FontWeight.w700)),
             Text(
-              'MusicBrainz ${m.via == 'discography' ? 'discography' : '(embedded id)'} · '
+              '${m.via == 'Discogs' ? 'Discogs' : m.via == 'discography' ? 'MusicBrainz discography' : 'MusicBrainz (embedded id)'} · '
               '${m.assignment.pairs.length} of ${m.release.tracks.length} tracks matched',
               style: const TextStyle(color: Palette.textDim, fontSize: 12),
             ),

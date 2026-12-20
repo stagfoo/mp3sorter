@@ -15,6 +15,7 @@ import 'package:just_audio/just_audio.dart';
 
 import '../core/batch.dart';
 import '../core/context.dart';
+import '../core/discogs.dart';
 import '../core/discography.dart';
 import '../core/evidence.dart';
 import '../core/folder_loader.dart';
@@ -33,19 +34,30 @@ import '../core/tags.dart';
 // its whole enclosing context, and a context that holds `this` drags the
 // AudioPlayer along — which cannot cross an isolate boundary, and fails at
 // runtime, not at compile time.
-Future<int> _cleanTemps(String root) => Isolate.run(() => cleanStaleTemps(root));
+Future<int> _cleanTemps(String root) =>
+    Isolate.run(() => cleanStaleTemps(root));
 Future<TrackInfo> _readTrack(String path) =>
     Isolate.run(() => readTrackInfo(path));
 Future<WriteResult> _writeTrack(String path, TagSet tags, CoverImage? cover) =>
     Isolate.run(() => writeTagsAtomic(path, tags, cover: cover));
 Future<FolderContext> _loadContext(FolderJob job) =>
     Isolate.run(() => loadFolderContext(job));
-Future<List<TrackInfo>> _readTracks(List<String> paths) =>
-    Isolate.run(() => [for (final p in paths) readTrackInfo(p, withCover: false)]);
+Future<List<TrackInfo>> _readTracks(List<String> paths) => Isolate.run(
+  () => [for (final p in paths) readTrackInfo(p, withCover: false)],
+);
 Future<WriteResult> _undoTrack(
-        String path, Uint8List? block, TagSet before, int covers) =>
-    Isolate.run(() => undoWrite(path,
-        originalTagBlock: block, before: before, coversBefore: covers));
+  String path,
+  Uint8List? block,
+  TagSet before,
+  int covers,
+) => Isolate.run(
+  () => undoWrite(
+    path,
+    originalTagBlock: block,
+    before: before,
+    coversBefore: covers,
+  ),
+);
 
 /// Where the cover on a card came from.
 enum CoverSource { embedded, folder, coverArtArchive }
@@ -112,15 +124,15 @@ class CardData {
   }
 
   /// The file will gain a cover it does not have.
-  bool get addsCover =>
-      cover != null && coverSource != CoverSource.embedded;
+  bool get addsCover => cover != null && coverSource != CoverSource.embedded;
 }
 
 /// The mean confidence over the fields a guess fills, for its chip.
 double _overall(TrackBeliefs b) {
   final ps = [
     for (final f in Field.values)
-      if (b.best(f) != null && b.best(f)!.probability >= 0.5) b.best(f)!.probability
+      if (b.best(f) != null && b.best(f)!.probability >= 0.5)
+        b.best(f)!.probability,
   ];
   return ps.isEmpty ? 0 : ps.reduce((a, c) => a + c) / ps.length;
 }
@@ -148,10 +160,15 @@ class Tagger extends ChangeNotifier {
     // One pacer for everything that talks to musicbrainz.org: the limit is
     // per client, not per kind of request.
     final mbPacer = Pacer();
-    _mb = MusicBrainzLookup(JsonClient(fetch: _fetch, cache: cache, pacer: mbPacer));
+    _mb = MusicBrainzLookup(
+      JsonClient(fetch: _fetch, cache: cache, pacer: mbPacer),
+    );
     _disco = Discography(
       fetch: _fetch,
-      cache: LookupCache(File('${appDir.path}/discography_cache.json'), maxEntries: 3000),
+      cache: LookupCache(
+        File('${appDir.path}/discography_cache.json'),
+        maxEntries: 3000,
+      ),
       pacer: mbPacer,
     );
     audioDirs = {for (final p in queue) dirOf(p)};
@@ -176,6 +193,7 @@ class Tagger extends ChangeNotifier {
   final Fetcher _fetch;
   late final MusicBrainzLookup _mb;
   late final Discography _disco;
+  DiscogsLookup? _discogs;
   late final Set<String> audioDirs;
   final Map<String, FolderContext> _contexts = {};
   final Map<String, Future<FolderContext>> _contextJobs = {};
@@ -270,7 +288,12 @@ class Tagger extends ChangeNotifier {
     final ctx = _contexts[dirOf(path)];
     if (ctx == null) return const [];
     final mates = ctx.albumMates(path).toSet();
-    return batchTargets(queue, index, session.isPending, sameAlbum: mates.contains);
+    return batchTargets(
+      queue,
+      index,
+      session.isPending,
+      sameAlbum: mates.contains,
+    );
   }
 
   /// The folder context for [path]'s folder, if it has been read.
@@ -327,9 +350,10 @@ class Tagger extends ChangeNotifier {
     final c = card(path);
     if (!c.loaded) {
       c.info = await _readTrack(path);
-      c.offline = offlineCandidates(filePath: path, root: root)
-          .where((x) => x.source == CandidateSource.filename)
-          .toList();
+      c.offline = offlineCandidates(
+        filePath: path,
+        root: root,
+      ).where((x) => x.source == CandidateSource.filename).toList();
       c.draft = c.info!.tags;
       final ctx = await _contextFor(dirOf(path));
       _applyBeliefs(c, ctx);
@@ -357,8 +381,13 @@ class Tagger extends ChangeNotifier {
     final have = _contexts[dir];
     if (have != null) return have;
     final job = _contextJobs.putIfAbsent(dir, () {
-      final paths = [for (final p in queue) if (dirOf(p) == dir) p];
-      return _loadContext(FolderJob(root: root, dir: dir, paths: paths, audioDirs: audioDirs));
+      final paths = [
+        for (final p in queue)
+          if (dirOf(p) == dir) p,
+      ];
+      return _loadContext(
+        FolderJob(root: root, dir: dir, paths: paths, audioDirs: audioDirs),
+      );
     });
     final ctx = await job;
     _contexts[dir] = ctx;
@@ -373,7 +402,10 @@ class Tagger extends ChangeNotifier {
     final info = c.info;
     if (info == null) return;
     final album = albumOf(c.path)?.match;
-    final b = ctx.beliefsFor(c.path, extra: album?.evidenceFor(c.path) ?? const []);
+    final b = ctx.beliefsFor(
+      c.path,
+      extra: album?.evidenceFor(c.path) ?? const [],
+    );
     c.beliefs = b;
     final tags = info.tags.normalised();
     var draft = c.draft;
@@ -420,13 +452,16 @@ class Tagger extends ChangeNotifier {
     final state = _albums.putIfAbsent(key, () => AlbumMatchState(mates));
     if (state.running || state.match != null || state.status != null) return;
     state.running = true;
-    final files = [for (final f in ctx.files) if (mates.contains(f.path)) f];
+    final files = [
+      for (final f in ctx.files)
+        if (mates.contains(f.path)) f,
+    ];
     // The album's artist and title, as the evidence has them now.
     final beliefs = [for (final p in mates) ctx.beliefsFor(p)];
     String? vote(Field f) {
       final names = [
         for (final b in beliefs)
-          if (b.best(f) != null) b.best(f)!.value as String
+          if (b.best(f) != null) b.best(f)!.value as String,
       ];
       final cl = clusterNames(names);
       return cl.isEmpty ? null : cl.first.best;
@@ -440,14 +475,55 @@ class Tagger extends ChangeNotifier {
     final yearB = beliefs.first.best(Field.year);
     final m = await _disco.matchFolder(
       files: files,
-      artistName: vote(Field.albumArtist) ?? ctx.folderArtist ?? ctx.consensusArtist ?? vote(Field.artist),
-      albumName: isAlbum ? (ctx.folderAlbum ?? vote(Field.album)) : vote(Field.album),
+      artistName:
+          vote(Field.albumArtist) ??
+          ctx.folderArtist ??
+          ctx.consensusArtist ??
+          vote(Field.artist),
+      albumName: isAlbum
+          ? (ctx.folderAlbum ?? vote(Field.album))
+          : vote(Field.album),
       year: yearB?.value as int?,
-      albumIds: (ids.entries.toList()..sort((a, b) => b.value.compareTo(a.value))).map((e) => e.key).toList(),
+      albumIds:
+          (ids.entries.toList()..sort((a, b) => b.value.compareTo(a.value)))
+              .map((e) => e.key)
+              .toList(),
     );
+    var found = m;
+    // Discogs, if the person gave a token, for what MusicBrainz didn't
+    // match well.
+    final artistName =
+        vote(Field.albumArtist) ??
+        ctx.folderArtist ??
+        ctx.consensusArtist ??
+        vote(Field.artist);
+    final albumName = isAlbum
+        ? (ctx.folderAlbum ?? vote(Field.album))
+        : vote(Field.album);
+    if ((found == null || found.confidence < 0.6) &&
+        settings.discogsToken.isNotEmpty &&
+        artistName != null &&
+        albumName != null) {
+      if (_discogs?.token != settings.discogsToken)
+        _discogs = DiscogsLookup(
+          fetch: _fetch,
+          cache: _disco.cache,
+          token: settings.discogsToken,
+        );
+      final d = await _discogs!.matchFolder(
+        files: files,
+        artistName: artistName,
+        albumName: albumName,
+        year: yearB?.value as int?,
+      );
+      if (d != null && (found == null || d.confidence > found.confidence))
+        found = d;
+    }
     state.running = false;
-    state.match = (m != null && m.confidence >= 0.35) ? m : null;
-    state.status = state.match != null ? LookupStatus.ok : (_disco.lastStatus ?? LookupStatus.noMatch);
+    state.match = (found != null && found.confidence >= 0.35) ? found : null;
+    state.status = state.match != null
+        ? LookupStatus.ok
+        : (_disco.lastStatus ?? LookupStatus.noMatch);
     unawaited(_disco.cache.save());
     if (state.match != null) {
       for (final p in mates) {
@@ -525,18 +601,20 @@ class Tagger extends ChangeNotifier {
 
     final artist = terms.artist;
     if (settings.lastFmKey.isNotEmpty && artist != null) {
-      c.genres = await LastFmLookup(_lastFm, settings.lastFmKey)
-          .genres(artist: artist, title: terms.title);
+      c.genres = await LastFmLookup(
+        _lastFm,
+        settings.lastFmKey,
+      ).genres(artist: artist, title: terms.title);
     }
     c.lookingUp = false;
     unawaited(_cache.save());
 
     // No cover anywhere yet: fetch the best match's, so it can be embedded.
     if (c.cover == null && found.isNotEmpty) {
-      await _fetchCover(c, found.firstWhere(
-        (x) => x.releaseId != null,
-        orElse: () => found.first,
-      ));
+      await _fetchCover(
+        c,
+        found.firstWhere((x) => x.releaseId != null, orElse: () => found.first),
+      );
     }
     if (_isCurrent(c.path)) notifyListeners();
   }
@@ -572,7 +650,9 @@ class Tagger extends ChangeNotifier {
       // Offline or the archive is slow: the card simply has no cover yet.
     }
     final type = bytes == null ? null : sniffImageType(bytes);
-    if (bytes != null && type != null && c.coverSource != CoverSource.embedded) {
+    if (bytes != null &&
+        type != null &&
+        c.coverSource != CoverSource.embedded) {
       c.cover = CoverImage(bytes, type);
       c.coverSource = CoverSource.coverArtArchive;
     }
@@ -653,8 +733,12 @@ class Tagger extends ChangeNotifier {
     if (c == null || busy) return;
     busy = true;
     notifyListeners();
-    final ok = await _write(c.path, c.draft, c.addsCover ? c.cover : null,
-        group: journal.newId());
+    final ok = await _write(
+      c.path,
+      c.draft,
+      c.addsCover ? c.cover : null,
+      group: journal.newId(),
+    );
     busy = false;
     if (ok) await _advance();
     notifyListeners();
@@ -672,11 +756,16 @@ class Tagger extends ChangeNotifier {
   /// What a swipe-up would do to each of the rest of the album: their own
   /// suggestions on empty fields, plus this card's album fields where they
   /// have none (or everywhere, with [replaceDifferent]).
-  Future<List<BatchChange>> planBatchFor({bool replaceDifferent = false}) async {
+  Future<List<BatchChange>> planBatchFor({
+    bool replaceDifferent = false,
+  }) async {
     final c = current;
     if (c == null) return const [];
     final targets = [for (final i in batchIndexes) queue[i]];
-    final unread = [for (final p in targets) if (!card(p).loaded) p];
+    final unread = [
+      for (final p in targets)
+        if (!card(p).loaded) p,
+    ];
     if (unread.isNotEmpty) {
       final infos = await _readTracks(unread);
       for (final i in infos) {
@@ -694,7 +783,11 @@ class Tagger extends ChangeNotifier {
         final b = ctx.beliefsFor(p, extra: album?.evidenceFor(p) ?? const []);
         // Per-track fields only: the album-level ones come from this card.
         final t = b.asTags(minimum: settings.autofillThreshold);
-        own[p] = TagSet(artist: t.artist, title: t.title, trackNumber: t.trackNumber);
+        own[p] = TagSet(
+          artist: t.artist,
+          title: t.title,
+          trackNumber: t.trackNumber,
+        );
       }
     }
     return planBatch(
@@ -718,14 +811,25 @@ class Tagger extends ChangeNotifier {
     var written = 0;
     var failed = 0;
     final cover = c.cover;
-    if (await _write(c.path, c.draft, c.addsCover ? cover : null, group: group)) {
+    if (await _write(
+      c.path,
+      c.draft,
+      c.addsCover ? cover : null,
+      group: group,
+    )) {
       for (final ch in changes) {
-        if (ch.isNoop && (cover == null || card(ch.path).info?.hasCover == true)) {
+        if (ch.isNoop &&
+            (cover == null || card(ch.path).info?.hasCover == true)) {
           continue;
         }
         final hasCover = card(ch.path).info?.hasCover ?? true;
-        final ok = await _write(ch.path, ch.after, hasCover ? null : cover,
-            group: group, quiet: true);
+        final ok = await _write(
+          ch.path,
+          ch.after,
+          hasCover ? null : cover,
+          group: group,
+          quiet: true,
+        );
         ok ? written++ : failed++;
       }
     }
@@ -738,8 +842,13 @@ class Tagger extends ChangeNotifier {
     return written;
   }
 
-  Future<bool> _write(String path, TagSet tags, CoverImage? cover,
-      {required String group, bool quiet = false}) async {
+  Future<bool> _write(
+    String path,
+    TagSet tags,
+    CoverImage? cover, {
+    required String group,
+    bool quiet = false,
+  }) async {
     final result = await _writeTrack(path, tags, cover);
     if (!result.ok) {
       session.set(path, TrackStatus.failed);

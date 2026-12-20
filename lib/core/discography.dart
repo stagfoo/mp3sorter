@@ -264,7 +264,11 @@ class AlbumMatch {
     this.artist,
     this.group,
     this.via = 'discography',
+    this.source = EvidenceSource.discography,
   });
+
+  /// Which discography it came from, for the evidence's reliability.
+  final EvidenceSource source;
 
   final MbArtist? artist;
   final MbReleaseGroup? group;
@@ -289,17 +293,17 @@ class AlbumMatch {
     final s = confidence;
     final albumArtist = release.artist ?? artist?.name;
     return [
-      Evidence(Field.album, release.title, EvidenceSource.discography, strength: s, note: note),
+      Evidence(Field.album, release.title, source, strength: s, note: note),
       if (albumArtist != null)
-        Evidence(Field.albumArtist, albumArtist, EvidenceSource.discography, strength: s, note: note),
+        Evidence(Field.albumArtist, albumArtist, source, strength: s, note: note),
       if ((track.artist ?? albumArtist) != null)
-        Evidence(Field.artist, (track.artist ?? albumArtist)!, EvidenceSource.discography,
+        Evidence(Field.artist, (track.artist ?? albumArtist)!, source,
             strength: s, note: note),
-      Evidence(Field.title, track.title, EvidenceSource.discography,
+      Evidence(Field.title, track.title, source,
           strength: s * score.score, note: note),
-      Evidence(Field.trackNumber, track.position, EvidenceSource.discography,
+      Evidence(Field.trackNumber, track.position, source,
           strength: s * score.score, note: note),
-      if (year != null) Evidence(Field.year, year!, EvidenceSource.discography, strength: s, note: note),
+      if (year != null) Evidence(Field.year, year!, source, strength: s, note: note),
     ];
   }
 }
