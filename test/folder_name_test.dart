@@ -54,4 +54,13 @@ void main() {
     expect(parseFolderName('shinedown').name, 'Shinedown');
     expect(parseFolderName('Music').name, isNull);
   });
+
+  test('a leading year before " - " is the year, not the artist', () {
+    final f = parseFolderName('2018 - Attention Attention');
+    expect(f.artist, isNull);
+    expect(f.year, 2018);
+    expect(f.name, 'Attention Attention');
+    expect(parseFolderName('(2005) - Us and Them').year, 2005);
+    expect(parseFolderName('Shinedown - Us and Them').artist, 'Shinedown');
+  });
 }

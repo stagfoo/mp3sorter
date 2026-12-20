@@ -117,7 +117,9 @@ class Glass extends StatelessWidget {
           ),
         ],
       ),
-      child: child,
+      // Its own transparent Material, so list tiles and ink inside paint
+      // on the glass instead of under it.
+      child: Material(type: MaterialType.transparency, child: child),
     );
   }
 }

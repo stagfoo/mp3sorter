@@ -755,7 +755,7 @@ class _TrackCard extends StatelessWidget {
         TextSpan(text: value ?? '—'),
         if (sug != null)
           TextSpan(
-            text: '  ✦${(sug.probability * 100).round()}%',
+            text: '  guess ${(sug.probability * 100).round()}%',
             style: TextStyle(color: confidenceColour(sug.probability), fontWeight: FontWeight.w700, fontSize: 11),
           ),
         if (con != null)

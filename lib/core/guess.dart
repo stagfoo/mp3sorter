@@ -328,7 +328,14 @@ FolderName parseFolderName(String raw) {
     s = ay.group(3)!;
   } else if (s.contains(' - ')) {
     final i = s.indexOf(' - ');
-    artist = s.substring(0, i);
+    final left = s.substring(0, i).trim();
+    final y = RegExp(r'^[(\[]?((?:19|20)\d\d)[)\]]?$').firstMatch(left);
+    if (y != null) {
+      // "2018 - Attention Attention": a year, not an artist called 2018.
+      year = int.parse(y.group(1)!);
+    } else {
+      artist = left;
+    }
     s = s.substring(i + 3);
   } else if (!s.contains(' ') && s.contains('_')) {
     final lead = _yearLead.firstMatch(s);

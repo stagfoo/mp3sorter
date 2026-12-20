@@ -364,7 +364,7 @@ FolderContext buildFolderContext(FolderInput input) {
         // Artists vary on compilations; only a clear majority speaks.
         if (f == Field.artist && share < 0.6) continue;
         ev[p]!.add(Evidence(f, top.best, EvidenceSource.siblingConsensus,
-            strength: share * (top.count >= 2 ? 1 : 0.7),
+            strength: _consensus(share, top.count, others.length),
             note: '${top.count} of ${others.length} other tracks'));
       }
       // Every track on the album by one artist: that's the album artist.
@@ -379,7 +379,7 @@ FolderContext buildFolderContext(FolderInput input) {
       if (y != null) {
         final have = others.where((o) => o.tags.year != null).length;
         ev[p]!.add(Evidence(Field.year, y.$1, EvidenceSource.siblingConsensus,
-            strength: (y.$2 / have) * (y.$2 >= 2 ? 1 : 0.7),
+            strength: _consensus(y.$2 / have, y.$2, others.length),
             note: '${y.$2} of ${others.length} other tracks'));
       }
     }
@@ -544,4 +544,13 @@ FolderContext buildFolderContext(FolderInput input) {
         if (t.extras[kMbAlbumId] != null) t.path: t.extras[kMbAlbumId]!
     },
   );
+}
+
+/// How much the other tracks' agreement counts: the share of the tagged
+/// ones that agree, weighed by how many of all the others carry the tag
+/// at all, so one stray tag among six untagged tracks can't outvote the
+/// folder name.
+double _consensus(double share, int agree, int others) {
+  final coverage = others == 0 ? 0.0 : agree / others;
+  return share * (0.4 + 0.6 * coverage) * (agree >= 2 ? 1 : 0.7);
 }
