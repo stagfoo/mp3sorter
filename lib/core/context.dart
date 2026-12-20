@@ -552,5 +552,7 @@ FolderContext buildFolderContext(FolderInput input) {
 /// folder name.
 double _consensus(double share, int agree, int others) {
   final coverage = others == 0 ? 0.0 : agree / others;
-  return share * (0.4 + 0.6 * coverage) * (agree >= 2 ? 1 : 0.7);
+  // Two or more agreeing tracks are a real signal even in a half-tagged
+  // folder; a lone tag is weak unless it's most of the folder.
+  return agree >= 2 ? share * (0.75 + 0.25 * coverage) : share * 0.5 * (0.4 + 0.6 * coverage);
 }
