@@ -5,9 +5,13 @@ import 'package:flutter/services.dart';
 import 'package:stagfoo_design/stagfoo_design.dart'
     show SfSwipe, SfSwipeCard, SfSwipeController;
 
+import '../core/batch.dart';
+import '../core/evidence.dart';
 import '../core/library.dart';
 import '../core/net.dart' show LookupStatus;
 import '../core/tags.dart';
+import 'review_sheet.dart';
+import 'shelf.dart';
 import 'tagger.dart';
 import 'theme.dart';
 
@@ -81,8 +85,36 @@ class _SwipeScreenState extends State<SwipeScreen> {
       case SwipeAction.skip:
         await t.skip();
       case SwipeAction.batch:
-        await t.batch();
+        // A big album is confirmed on the review sheet first; cancelling
+        // brings the card back.
+        if (t.batchIndexes.length > kConfirmBatchOver) {
+          await _reviewAlbum();
+        } else {
+          await t.batch();
+        }
     }
+  }
+
+  Future<void> _reviewAlbum() async {
+    final c = t.current;
+    if (c == null) return;
+    final plan = await t.planBatchFor();
+    if (!mounted) return;
+    final res = await showAlbumReview(
+      context,
+      album: c.draft.album ?? 'this album',
+      plan: plan,
+      replan: (replace) => t.planBatchFor(replaceDifferent: replace),
+    );
+    if (res != null) await t.batch(plan: res.plan);
+  }
+
+  Future<void> _why(Field f) async {
+    final c = t.current;
+    final beliefs = c?.beliefs?.byField[f];
+    if (c == null || beliefs == null || beliefs.isEmpty) return;
+    final pick = await showWhy(context, field: f, beliefs: beliefs, current: fieldOf(c.draft, f));
+    if (pick != null) t.useValue(f, pick.$1);
   }
 
   // ---- keyboard ----------------------------------------------------------
@@ -144,14 +176,21 @@ class _SwipeScreenState extends State<SwipeScreen> {
             ),
             title: Column(
               children: [
-                const Text('mp3sorter',
-                    style: TextStyle(fontWeight: FontWeight.w600)),
+                const Text('MP3 Sorter',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
                 Text(folder,
                     style: const TextStyle(
                         fontSize: 12, color: Palette.textDim)),
               ],
             ),
             actions: [
+              IconButton(
+                tooltip: t.settings.onlineLookups
+                    ? 'Online lookups are on (tap to go offline)'
+                    : 'Offline (tap to look things up online)',
+                icon: Icon(t.settings.onlineLookups ? Icons.cloud_done_outlined : Icons.cloud_off_outlined),
+                onPressed: () => t.setOnline(!t.settings.onlineLookups),
+              ),
               IconButton(
                 tooltip: 'Undo last save (Ctrl+Z)',
                 icon: const Icon(Icons.undo),
@@ -184,7 +223,7 @@ class _SwipeScreenState extends State<SwipeScreen> {
         content: Text(
           '→ or Enter   save\n'
           '←            skip\n'
-          '↑            save + album to rest of folder\n'
+          '↑            save + album details to the rest of its album\n'
           '↓ or ⌫       bring back last skipped\n'
           'Space        play / pause\n'
           '1–9          pick a suggestion\n'
@@ -197,41 +236,18 @@ class _SwipeScreenState extends State<SwipeScreen> {
   }
 
   Widget _done() {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Glass(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.check_circle_outline,
-                  size: 48, color: Palette.save),
-              const SizedBox(height: 12),
-              const Text('Folder done',
-                  style: TextStyle(fontSize: 22, fontWeight: FontWeight.w600)),
-              const SizedBox(height: 8),
-              Text('${t.doneCount} saved · ${t.skippedCount} skipped',
-                  style: const TextStyle(color: Palette.textDim)),
-              const SizedBox(height: 20),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (t.skippedCount > 0)
-                    TextButton(
-                      onPressed: t.back,
-                      child: const Text('Revisit skipped'),
-                    ),
-                  FilledButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    child: const Text('Choose another folder'),
-                  ),
-                ],
-              ),
-            ],
-          ),
+    return CritterState(
+      mood: 'success',
+      title: 'Folder done',
+      message: '${t.doneCount} saved · ${t.skippedCount} skipped',
+      actions: [
+        if (t.skippedCount > 0)
+          OutlinedButton(onPressed: t.back, child: const Text('Revisit skipped')),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Choose another folder'),
         ),
-      ),
+      ],
     );
   }
 
@@ -257,6 +273,17 @@ class _SwipeScreenState extends State<SwipeScreen> {
               style: const TextStyle(color: Palette.textDim, fontSize: 13),
             ),
           ),
+          if (t.contextOf(c.path) case final ctx?)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 2, 20, 0),
+              child: Text(
+                ctx.roleNote,
+                textAlign: TextAlign.center,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Palette.textDim, fontSize: 12),
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 20),
             child: _nowPlaying(c),
@@ -265,7 +292,7 @@ class _SwipeScreenState extends State<SwipeScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: _Scrubber(tagger: t),
           ),
-          _controls(),
+          _controls(c),
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
             child: _variations(c),
@@ -275,6 +302,8 @@ class _SwipeScreenState extends State<SwipeScreen> {
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
               child: _Editor(
                 key: ValueKey('${c.path}#${t.cardEpoch}'),
+                card: c,
+                onWhy: _why,
                 draft: c.draft,
                 onChanged: (f) {
                   t.edit(f);
@@ -325,7 +354,7 @@ class _SwipeScreenState extends State<SwipeScreen> {
           labels: const {
             SfSwipe.right: 'Save tags',
             SfSwipe.left: 'Skip',
-            SfSwipe.up: 'Save, and give the rest of the folder this album',
+            SfSwipe.up: 'Save, and give the rest of its album these album details',
           },
           enabled: !t.busy && !t.finished,
           keyboard: false, // the screen's own key handler calls _perform
@@ -394,7 +423,7 @@ class _SwipeScreenState extends State<SwipeScreen> {
     );
   }
 
-  Widget _controls() {
+  Widget _controls(CardData c) {
     final canBatch = t.batchIndexes.isNotEmpty;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -445,8 +474,9 @@ class _SwipeScreenState extends State<SwipeScreen> {
           ),
           IconButton(
             tooltip: canBatch
-                ? 'Save + album to ${t.batchIndexes.length} more (↑)'
-                : 'No more tracks in this folder',
+                ? 'Save + album details to ${_tracks(t.batchIndexes.length)} more '
+                    'of ${c.draft.album ?? 'this album'} (↑)'
+                : 'No other waiting tracks on this album',
             iconSize: 28,
             color: Palette.batch,
             icon: Badge(
@@ -489,9 +519,10 @@ class _SwipeScreenState extends State<SwipeScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        _albumPanel(c),
         Row(
           children: [
-            const Text('Metadata Variations',
+            const Text('Suggestions',
                 style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
             const SizedBox(width: 10),
             status,
@@ -542,6 +573,79 @@ class _SwipeScreenState extends State<SwipeScreen> {
           ),
         ),
       ],
+    );
+  }
+
+  /// The discography match for this card's album: what it matched, how
+  /// sure, and a review of what it would change.
+  Widget _albumPanel(CardData c) {
+    final a = t.albumOf(c.path);
+    final n = t.batchIndexes.length;
+    Widget? body;
+    if (a == null) {
+      if (!t.settings.onlineLookups) {
+        body = Row(children: [
+          const Icon(Icons.cloud_off_outlined, size: 18, color: Palette.textDim),
+          const SizedBox(width: 8),
+          const Expanded(
+              child: Text('Offline: suggestions come from the folder, filenames and tags.',
+                  style: TextStyle(color: Palette.textDim, fontSize: 12))),
+          TextButton(onPressed: () => t.setOnline(true), child: const Text('Go online')),
+        ]);
+      }
+    } else if (a.running) {
+      body = const Row(children: [
+        SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+        SizedBox(width: 10),
+        Expanded(child: Text('Asking MusicBrainz which album this is…', style: TextStyle(fontSize: 13))),
+      ]);
+    } else if (a.match case final m?) {
+      final pct = (m.confidence * 100).round();
+      body = Row(children: [
+        SizedBox(
+          width: 36,
+          height: 36,
+          child: Stack(alignment: Alignment.center, children: [
+            CircularProgressIndicator(
+                value: m.confidence, strokeWidth: 3, color: confidenceColour(m.confidence),
+                backgroundColor: Palette.glassBorder),
+            Text('$pct', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+          ]),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('${m.release.title}${m.year == null ? '' : ' (${m.year})'}',
+                maxLines: 1, overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w700)),
+            Text(
+              'MusicBrainz ${m.via == 'discography' ? 'discography' : '(embedded id)'} · '
+              '${m.assignment.pairs.length} of ${m.release.tracks.length} tracks matched',
+              style: const TextStyle(color: Palette.textDim, fontSize: 12),
+            ),
+          ]),
+        ),
+        if (n > 0)
+          TextButton(onPressed: t.busy ? null : _reviewAlbum, child: Text('Review ${_tracks(n + 1)}')),
+      ]);
+    } else if (a.status == LookupStatus.offline || a.status == LookupStatus.rateLimited) {
+      body = Row(children: [
+        const Icon(Icons.cloud_off, size: 18, color: Palette.textDim),
+        const SizedBox(width: 8),
+        Expanded(
+            child: Text(
+                a.status == LookupStatus.offline ? 'Couldn\'t reach MusicBrainz.' : 'MusicBrainz is busy.',
+                style: const TextStyle(color: Palette.textDim, fontSize: 12))),
+        TextButton(onPressed: t.retryAlbum, child: const Text('Try again')),
+      ]);
+    } else {
+      body = const Text('No matching album in the artist\'s MusicBrainz discography.',
+          style: TextStyle(color: Palette.textDim, fontSize: 12));
+    }
+    if (body == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Glass(padding: const EdgeInsets.fromLTRB(12, 8, 8, 8), radius: 16, child: body),
     );
   }
 
@@ -614,11 +718,11 @@ class _TrackCard extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 10),
-          _line('Artist', d.artist),
-          _line('Track', d.title ?? splitPath(card.path).$2),
-          _line('Album', d.album),
-          _line('Source', source),
-          _line('Tags', d.genre),
+          _line('Artist', d.artist, Field.artist),
+          _line('Track', d.title ?? splitPath(card.path).$2, Field.title),
+          _line('Album', d.album, Field.album),
+          _line('Source', source, null),
+          _line('Genre', d.genre, Field.genre),
           const SizedBox(height: 6),
           Row(
             children: [
@@ -641,12 +745,24 @@ class _TrackCard extends StatelessWidget {
     );
   }
 
-  Widget _line(String label, String? value) {
+  Widget _line(String label, String? value, Field? f) {
+    final sug = f == null ? null : card.suggested[f];
+    final con = f == null ? null : card.conflicts[f];
     return Text.rich(
       TextSpan(children: [
         TextSpan(
             text: '$label: ', style: const TextStyle(color: Palette.textDim)),
         TextSpan(text: value ?? '—'),
+        if (sug != null)
+          TextSpan(
+            text: '  ✦${(sug.probability * 100).round()}%',
+            style: TextStyle(color: confidenceColour(sug.probability), fontWeight: FontWeight.w700, fontSize: 11),
+          ),
+        if (con != null)
+          const TextSpan(
+            text: '  ⚑',
+            style: TextStyle(color: Palette.batch, fontWeight: FontWeight.w700),
+          ),
       ]),
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
@@ -654,6 +770,8 @@ class _TrackCard extends StatelessWidget {
     );
   }
 }
+
+String _tracks(int n) => '$n ${n == 1 ? 'track' : 'tracks'}';
 
 String _mmss(int s) => '${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}';
 
@@ -684,7 +802,7 @@ class _IntentStamp extends StatelessWidget {
       SwipeAction.save => ('SAVE', Palette.save),
       SwipeAction.skip => ('SKIP', Palette.skip),
       SwipeAction.batch => (
-          batchCount == 0 ? 'SAVE' : 'ALBUM → +$batchCount',
+          batchCount == 0 ? 'SAVE' : 'ALBUM +${_tracks(batchCount)}',
           Palette.batch
         ),
     };
@@ -772,8 +890,16 @@ class _Scrubber extends StatelessWidget {
 /// The inline fields. Re-created (by key) whenever a chip is chosen or the
 /// card changes, so they always start from the current draft.
 class _Editor extends StatefulWidget {
-  const _Editor({super.key, required this.draft, required this.onChanged});
+  const _Editor({
+    super.key,
+    required this.draft,
+    required this.onChanged,
+    required this.card,
+    required this.onWhy,
+  });
   final TagSet draft;
+  final CardData card;
+  final void Function(Field) onWhy;
   final void Function(TagSet Function(TagSet)) onChanged;
 
   @override
@@ -817,14 +943,49 @@ class _EditorState extends State<_Editor> {
     );
   }
 
+  static const _fields = {
+    'title': Field.title,
+    'artist': Field.artist,
+    'album': Field.album,
+    'albumArtist': Field.albumArtist,
+    'year': Field.year,
+    'track': Field.trackNumber,
+    'genre': Field.genre,
+  };
+
   Widget _field(String key, String label, {bool number = false}) {
+    final f = _fields[key]!;
+    final c = widget.card;
+    final options = c.beliefs?.byField[f] ?? const [];
+    final sug = c.suggested[f];
+    final con = c.conflicts[f];
+    String? helper;
+    if (sug != null) {
+      helper = 'Suggested, ${(sug.probability * 100).round()}%: ${sug.reasons.first}';
+    } else if (con != null) {
+      helper = '${con.reasons.first} says "${con.value}" (${(con.probability * 100).round()}%)';
+    }
     return TextField(
       controller: _c[key],
       keyboardType: number ? TextInputType.number : TextInputType.text,
       inputFormatters:
           number ? [FilteringTextInputFormatter.digitsOnly] : null,
       textInputAction: TextInputAction.next,
-      decoration: InputDecoration(labelText: label),
+      decoration: InputDecoration(
+        labelText: label,
+        helperText: helper,
+        helperMaxLines: 2,
+        helperStyle: TextStyle(
+            color: sug != null ? confidenceColour(sug.probability) : Palette.batch, fontSize: 11),
+        suffixIcon: options.isEmpty
+            ? null
+            : IconButton(
+                tooltip: 'Where suggestions for $label come from',
+                icon: Text('${options.length}',
+                    style: const TextStyle(color: Palette.accent, fontWeight: FontWeight.w700)),
+                onPressed: () => widget.onWhy(f),
+              ),
+      ),
       onChanged: (v) => widget.onChanged((d) => _rebuild(d, key, v)),
     );
   }

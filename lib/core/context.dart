@@ -18,6 +18,7 @@
 /// with a confidence. Nothing here writes or overwrites anything.
 library;
 
+import 'assign.dart' show FileFacts;
 import 'evidence.dart';
 import 'extras.dart';
 import 'fuzzy.dart';
@@ -79,7 +80,20 @@ class FolderContext {
     required this.clusters,
     this.folderArtist,
     this.folderAlbum,
+    this.files = const [],
+    this.albumIds = const {},
+    this.consensusArtist,
   });
+
+  /// What matching against a tracklist needs, per track.
+  final List<FileFacts> files;
+
+  /// Path → the MusicBrainz album id in its tags, where there is one.
+  final Map<String, String> albumIds;
+
+  /// The artist most of the tracks are tagged with (or named as in their
+  /// filenames).
+  final String? consensusArtist;
 
   final String dir;
   final FolderRole role;
@@ -515,5 +529,19 @@ FolderContext buildFolderContext(FolderInput input) {
     clusters: clusters,
     folderArtist: fArtist,
     folderAlbum: fAlbum,
+    consensusArtist: consensusArtist,
+    files: [
+      for (final t in tracks)
+        FileFacts(
+          path: t.path,
+          title: t.tags.title ?? names[t.path]!.title,
+          seconds: t.durationSeconds,
+          trackNumber: t.tags.trackNumber ?? names[t.path]!.trackNumber,
+        )
+    ],
+    albumIds: {
+      for (final t in tracks)
+        if (t.extras[kMbAlbumId] != null) t.path: t.extras[kMbAlbumId]!
+    },
   );
 }

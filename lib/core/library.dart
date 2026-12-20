@@ -130,18 +130,27 @@ Future<CoverImage?> folderCover(String dir) async {
 }
 
 /// The tracks a swipe-up batch applies to: the ones after [index] in the
-/// queue that are in the same folder as it and still waiting.
+/// queue that are in the same folder, still waiting, and — when
+/// [sameAlbum] is given — on the same album as it.
+///
+/// Without the album check, a card among the opened folder's loose files
+/// offered to give "the rest of the folder" its album: a hundred unrelated
+/// tracks. The folder context's clusters say which tracks really go
+/// together; an album folder is one cluster, a mixed folder is many.
 List<int> batchTargets(
   List<String> queue,
   int index,
-  bool Function(String path) isPending,
-) {
+  bool Function(String path) isPending, {
+  bool Function(String path)? sameAlbum,
+}) {
   if (index < 0 || index >= queue.length) return const [];
   final dir = dirOf(queue[index]);
   final out = <int>[];
   for (var i = index + 1; i < queue.length; i++) {
     if (dirOf(queue[i]) != dir) break; // the queue is grouped by folder
-    if (isPending(queue[i])) out.add(i);
+    if (!isPending(queue[i])) continue;
+    if (sameAlbum != null && !sameAlbum(queue[i])) continue;
+    out.add(i);
   }
   return out;
 }

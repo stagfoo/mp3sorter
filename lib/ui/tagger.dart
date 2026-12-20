@@ -13,6 +13,12 @@ import 'dart:isolate';
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 
+import '../core/batch.dart';
+import '../core/context.dart';
+import '../core/discography.dart';
+import '../core/evidence.dart';
+import '../core/folder_loader.dart';
+import '../core/fuzzy.dart';
 import '../core/guess.dart';
 import '../core/lastfm.dart';
 import '../core/library.dart';
@@ -32,6 +38,10 @@ Future<TrackInfo> _readTrack(String path) =>
     Isolate.run(() => readTrackInfo(path));
 Future<WriteResult> _writeTrack(String path, TagSet tags, CoverImage? cover) =>
     Isolate.run(() => writeTagsAtomic(path, tags, cover: cover));
+Future<FolderContext> _loadContext(FolderJob job) =>
+    Isolate.run(() => loadFolderContext(job));
+Future<List<TrackInfo>> _readTracks(List<String> paths) =>
+    Isolate.run(() => [for (final p in paths) readTrackInfo(p, withCover: false)]);
 Future<WriteResult> _undoTrack(
         String path, Uint8List? block, TagSet before, int covers) =>
     Isolate.run(() => undoWrite(path,
@@ -62,22 +72,66 @@ class CardData {
   CoverSource? coverSource;
   bool fetchingCover = false;
 
+  /// What everything known says about each field, with provenance.
+  TrackBeliefs? beliefs;
+
+  /// Fields filled from [beliefs] because the file had nothing there.
+  Map<Field, Belief> suggested = {};
+
+  /// Fields the file has where the evidence points elsewhere, strongly.
+  /// Offered on the card; never applied by themselves.
+  Map<Field, Belief> conflicts = {};
+
+  /// Fields the person typed or picked a chip for: suggestions leave these
+  /// alone from then on.
+  final Set<Field> touched = {};
+
   bool get loaded => info != null;
 
-  List<Candidate> get candidates => [
-        if (info != null && !info!.tags.isEmpty)
-          Candidate(
-            label: 'As tagged',
-            source: CandidateSource.current,
-            tags: info!.tags,
-          ),
-        ...online,
-        ...offline,
-      ];
+  List<Candidate> get candidates {
+    final b = beliefs;
+    final guess = b?.asTags(minimum: 0.5);
+    final sure = b == null ? 0.0 : _overall(b);
+    return dedupeCandidates([
+      if (info != null && !info!.tags.isEmpty)
+        Candidate(
+          label: 'As tagged',
+          source: CandidateSource.current,
+          tags: info!.tags,
+        ),
+      if (guess != null && !guess.isEmpty)
+        Candidate(
+          label: 'Best guess · ${(sure * 100).round()}%',
+          source: CandidateSource.folder,
+          tags: guess,
+          score: 100,
+        ),
+      ...online,
+      ...offline,
+    ]);
+  }
 
   /// The file will gain a cover it does not have.
   bool get addsCover =>
       cover != null && coverSource != CoverSource.embedded;
+}
+
+/// The mean confidence over the fields a guess fills, for its chip.
+double _overall(TrackBeliefs b) {
+  final ps = [
+    for (final f in Field.values)
+      if (b.best(f) != null && b.best(f)!.probability >= 0.5) b.best(f)!.probability
+  ];
+  return ps.isEmpty ? 0 : ps.reduce((a, c) => a + c) / ps.length;
+}
+
+/// A track's album as matched against a discography.
+class AlbumMatchState {
+  AlbumMatchState(this.paths);
+  final List<String> paths;
+  AlbumMatch? match;
+  bool running = false;
+  LookupStatus? status;
 }
 
 class Tagger extends ChangeNotifier {
@@ -91,7 +145,16 @@ class Tagger extends ChangeNotifier {
     Fetcher? fetcher,
   }) : _fetch = fetcher ?? httpFetcher() {
     final cache = LookupCache(File('${appDir.path}/lookup_cache.json'));
-    _mb = MusicBrainzLookup(JsonClient(fetch: _fetch, cache: cache));
+    // One pacer for everything that talks to musicbrainz.org: the limit is
+    // per client, not per kind of request.
+    final mbPacer = Pacer();
+    _mb = MusicBrainzLookup(JsonClient(fetch: _fetch, cache: cache, pacer: mbPacer));
+    _disco = Discography(
+      fetch: _fetch,
+      cache: LookupCache(File('${appDir.path}/discography_cache.json'), maxEntries: 3000),
+      pacer: mbPacer,
+    );
+    audioDirs = {for (final p in queue) dirOf(p)};
     _lastFm = JsonClient(
       fetch: _fetch,
       cache: cache,
@@ -112,6 +175,13 @@ class Tagger extends ChangeNotifier {
 
   final Fetcher _fetch;
   late final MusicBrainzLookup _mb;
+  late final Discography _disco;
+  late final Set<String> audioDirs;
+  final Map<String, FolderContext> _contexts = {};
+  final Map<String, Future<FolderContext>> _contextJobs = {};
+
+  /// Keyed by the first path of the album's cluster.
+  final Map<String, AlbumMatchState> _albums = {};
   late final JsonClient _lastFm;
   late final LookupCache _cache;
   final Pacer _coverPacer = Pacer(interval: const Duration(milliseconds: 500));
@@ -191,8 +261,28 @@ class Tagger extends ChangeNotifier {
     return i == null ? null : queue[i];
   }
 
-  /// Tracks a swipe-up would apply the album to.
-  List<int> get batchIndexes => batchTargets(queue, index, session.isPending);
+  /// Tracks a swipe-up would apply the album to: the rest of the current
+  /// card's album, in its folder. Empty until the folder has been read, so a
+  /// batch can never reach past the album.
+  List<int> get batchIndexes {
+    final path = currentPath;
+    if (path == null) return const [];
+    final ctx = _contexts[dirOf(path)];
+    if (ctx == null) return const [];
+    final mates = ctx.albumMates(path).toSet();
+    return batchTargets(queue, index, session.isPending, sameAlbum: mates.contains);
+  }
+
+  /// The folder context for [path]'s folder, if it has been read.
+  FolderContext? contextOf(String path) => _contexts[dirOf(path)];
+
+  /// The discography match for [path]'s album, if any.
+  AlbumMatchState? albumOf(String path) {
+    for (final a in _albums.values) {
+      if (a.paths.contains(path)) return a;
+    }
+    return null;
+  }
 
   // ---- loading a card ----------------------------------------------------
 
@@ -237,14 +327,13 @@ class Tagger extends ChangeNotifier {
     final c = card(path);
     if (!c.loaded) {
       c.info = await _readTrack(path);
-      c.offline = offlineCandidates(filePath: path, root: root);
-      // Start from what the file says; where it says nothing, from the best
-      // offline guess. Online suggestions are offered, never auto-applied.
-      var draft = c.info!.tags;
-      for (final o in c.offline.reversed) {
-        draft = o.tags.overlaidWith(draft);
-      }
-      c.draft = draft;
+      c.offline = offlineCandidates(filePath: path, root: root)
+          .where((x) => x.source == CandidateSource.filename)
+          .toList();
+      c.draft = c.info!.tags;
+      final ctx = await _contextFor(dirOf(path));
+      _applyBeliefs(c, ctx);
+      unawaited(_matchAlbum(ctx, path));
       if (c.info!.cover != null) {
         c.cover = c.info!.cover;
         c.coverSource = CoverSource.embedded;
@@ -264,7 +353,159 @@ class Tagger extends ChangeNotifier {
 
   bool _isCurrent(String path) => currentPath == path;
 
+  Future<FolderContext> _contextFor(String dir) async {
+    final have = _contexts[dir];
+    if (have != null) return have;
+    final job = _contextJobs.putIfAbsent(dir, () {
+      final paths = [for (final p in queue) if (dirOf(p) == dir) p];
+      return _loadContext(FolderJob(root: root, dir: dir, paths: paths, audioDirs: audioDirs));
+    });
+    final ctx = await job;
+    _contexts[dir] = ctx;
+    return ctx;
+  }
+
+  /// Fills the card's empty fields from the evidence (at or above the
+  /// confidence threshold), and notes fields where the file disagrees with
+  /// strong evidence. Never touches a field the file already has, or one the
+  /// person edited.
+  void _applyBeliefs(CardData c, FolderContext ctx) {
+    final info = c.info;
+    if (info == null) return;
+    final album = albumOf(c.path)?.match;
+    final b = ctx.beliefsFor(c.path, extra: album?.evidenceFor(c.path) ?? const []);
+    c.beliefs = b;
+    final tags = info.tags.normalised();
+    var draft = c.draft;
+    final suggested = <Field, Belief>{};
+    final conflicts = <Field, Belief>{};
+    for (final f in Field.values) {
+      if (c.touched.contains(f)) continue;
+      final best = b.best(f);
+      final have = fieldOf(tags, f);
+      if (have == null) {
+        // Previously suggested values are re-decided from fresh evidence.
+        if (c.suggested.containsKey(f)) draft = withField(draft, f, null);
+        if (best != null && best.probability >= settings.autofillThreshold) {
+          draft = withField(draft, f, best.value);
+          suggested[f] = best;
+        }
+      } else if (best != null &&
+          best.probability >= 0.75 &&
+          !best.sources.contains(EvidenceSource.currentTag) &&
+          !_same(f, have, best.value)) {
+        conflicts[f] = best;
+      }
+    }
+    c.draft = draft;
+    c.suggested = suggested;
+    c.conflicts = conflicts;
+  }
+
+  bool _same(Field f, Object a, Object b) {
+    if (a is int || b is int) return a == b;
+    return f == Field.title
+        ? normaliseName(a as String) == normaliseName(b as String)
+        : sameName(a as String, b as String);
+  }
+
+  /// Matches the card's album against the artist's MusicBrainz
+  /// discography, once per album, in the background.
+  Future<void> _matchAlbum(FolderContext ctx, String path) async {
+    if (!settings.onlineLookups) return;
+    final mates = [path, ...ctx.albumMates(path)];
+    final isAlbum = ctx.role == FolderRole.album;
+    if (!isAlbum && mates.length < 2) return;
+    final key = ([...mates]..sort()).first;
+    final state = _albums.putIfAbsent(key, () => AlbumMatchState(mates));
+    if (state.running || state.match != null || state.status != null) return;
+    state.running = true;
+    final files = [for (final f in ctx.files) if (mates.contains(f.path)) f];
+    // The album's artist and title, as the evidence has them now.
+    final beliefs = [for (final p in mates) ctx.beliefsFor(p)];
+    String? vote(Field f) {
+      final names = [
+        for (final b in beliefs)
+          if (b.best(f) != null) b.best(f)!.value as String
+      ];
+      final cl = clusterNames(names);
+      return cl.isEmpty ? null : cl.first.best;
+    }
+
+    final ids = <String, int>{};
+    for (final p in mates) {
+      final id = ctx.albumIds[p];
+      if (id != null) ids.update(id, (v) => v + 1, ifAbsent: () => 1);
+    }
+    final yearB = beliefs.first.best(Field.year);
+    final m = await _disco.matchFolder(
+      files: files,
+      artistName: vote(Field.albumArtist) ?? ctx.folderArtist ?? ctx.consensusArtist ?? vote(Field.artist),
+      albumName: isAlbum ? (ctx.folderAlbum ?? vote(Field.album)) : vote(Field.album),
+      year: yearB?.value as int?,
+      albumIds: (ids.entries.toList()..sort((a, b) => b.value.compareTo(a.value))).map((e) => e.key).toList(),
+    );
+    state.running = false;
+    state.match = (m != null && m.confidence >= 0.35) ? m : null;
+    state.status = state.match != null ? LookupStatus.ok : (_disco.lastStatus ?? LookupStatus.noMatch);
+    unawaited(_disco.cache.save());
+    if (state.match != null) {
+      for (final p in mates) {
+        final c = _cards[p];
+        if (c != null && c.loaded) _applyBeliefs(c, ctx);
+      }
+      cardEpoch++;
+    }
+    notifyListeners();
+  }
+
+  /// Tries the discography again (after being offline).
+  Future<void> retryAlbum() async {
+    final path = currentPath;
+    if (path == null) return;
+    final a = albumOf(path);
+    if (a != null && !a.running) {
+      a.status = null;
+      a.match = null;
+    }
+    final ctx = _contexts[dirOf(path)];
+    if (ctx != null) await _matchAlbum(ctx, path);
+  }
+
+  /// Switches online lookups on or off from the swipe screen, and looks the
+  /// current card up straight away when switched on.
+  Future<void> setOnline(bool on) async {
+    settings.onlineLookups = on;
+    await settings.save();
+    notifyListeners();
+    if (!on) return;
+    final c = current;
+    if (c == null) return;
+    if (c.lookup == LookupStatus.noMatch && c.online.isEmpty) c.lookup = null;
+    final ctx = _contexts[dirOf(c.path)];
+    await Future.wait([
+      if (c.lookup == null && !c.lookingUp) _lookup(c),
+      if (ctx != null) retryAlbum(),
+    ]);
+  }
+
+  /// Uses another value for one field (from the "why" sheet).
+  void useValue(Field f, Object? value) {
+    final c = current;
+    if (c == null) return;
+    c.draft = withField(c.draft, f, value);
+    c.touched.add(f);
+    c.suggested.remove(f);
+    c.conflicts.remove(f);
+    cardEpoch++;
+    notifyListeners();
+  }
+
   Future<void> _lookup(CardData c) async {
+    if (!settings.onlineLookups) {
+      c.lookup = LookupStatus.noMatch;
+      return;
+    }
     final fromName = c.offline.isEmpty ? TagSet.empty : c.offline.first.tags;
     final terms = searchTerms(c.info?.tags ?? TagSet.empty, fromName);
     if (terms == null) {
@@ -354,6 +595,13 @@ class Tagger extends ChangeNotifier {
     if (c == null) return;
     c.chosen = cand;
     c.draft = c.draft.overlaidWith(cand.tags);
+    for (final f in Field.values) {
+      if (fieldOf(cand.tags.normalised(), f) != null) {
+        c.touched.add(f);
+        c.suggested.remove(f);
+        c.conflicts.remove(f);
+      }
+    }
     cardEpoch++; // the editor fields re-read the draft
     notifyListeners();
     if (c.coverSource != CoverSource.embedded &&
@@ -366,7 +614,15 @@ class Tagger extends ChangeNotifier {
   void edit(TagSet Function(TagSet) change) {
     final c = current;
     if (c == null) return;
+    final before = c.draft;
     c.draft = change(c.draft);
+    for (final f in Field.values) {
+      if (fieldOf(before, f) != fieldOf(c.draft, f)) {
+        c.touched.add(f);
+        c.suggested.remove(f);
+        c.conflicts.remove(f);
+      }
+    }
     // No notify: the text field already shows what was typed, and a rebuild
     // per keystroke would fight the cursor.
   }
@@ -413,43 +669,71 @@ class Tagger extends ChangeNotifier {
     await _advance();
   }
 
-  /// Swipe up: accept this card, then write its album, album artist, year,
-  /// genre and cover to every waiting track left in the same folder.
-  Future<int> batch() async {
+  /// What a swipe-up would do to each of the rest of the album: their own
+  /// suggestions on empty fields, plus this card's album fields where they
+  /// have none (or everywhere, with [replaceDifferent]).
+  Future<List<BatchChange>> planBatchFor({bool replaceDifferent = false}) async {
+    final c = current;
+    if (c == null) return const [];
+    final targets = [for (final i in batchIndexes) queue[i]];
+    final unread = [for (final p in targets) if (!card(p).loaded) p];
+    if (unread.isNotEmpty) {
+      final infos = await _readTracks(unread);
+      for (final i in infos) {
+        card(i.path).info = i;
+      }
+    }
+    final ctx = _contexts[dirOf(c.path)];
+    final album = albumOf(c.path)?.match;
+    final now = <String, TagSet>{};
+    final own = <String, TagSet>{};
+    for (final p in targets) {
+      final o = card(p);
+      now[p] = o.info!.tags;
+      if (ctx != null) {
+        final b = ctx.beliefsFor(p, extra: album?.evidenceFor(p) ?? const []);
+        // Per-track fields only: the album-level ones come from this card.
+        final t = b.asTags(minimum: settings.autofillThreshold);
+        own[p] = TagSet(artist: t.artist, title: t.title, trackNumber: t.trackNumber);
+      }
+    }
+    return planBatch(
+      shared: c.draft.albumFields(),
+      current: now,
+      own: own,
+      replaceDifferent: replaceDifferent,
+    );
+  }
+
+  /// Swipe up: save this card, then the planned changes to the rest of its
+  /// album, as one undoable group. [plan] is what the review sheet
+  /// approved; without one, the default plan (fill empty fields only).
+  Future<int> batch({List<BatchChange>? plan}) async {
     final c = current;
     if (c == null || busy) return 0;
-    final targets = batchIndexes;
+    final changes = plan ?? await planBatchFor();
     busy = true;
     notifyListeners();
     final group = journal.newId();
-    final shared = c.draft.albumFields();
     var written = 0;
     var failed = 0;
-    if (await _write(c.path, c.draft, c.addsCover ? c.cover : null,
-        group: group)) {
-      for (final i in targets) {
-        final path = queue[i];
-        final other = card(path);
-        // Each track keeps its own title, artist and number — read from its
-        // own tags or its own filename — with the album fields on top.
-        if (!other.loaded) {
-          other.info = await _readTrack(path);
-          other.offline = offlineCandidates(filePath: path, root: root);
+    final cover = c.cover;
+    if (await _write(c.path, c.draft, c.addsCover ? cover : null, group: group)) {
+      for (final ch in changes) {
+        if (ch.isNoop && (cover == null || card(ch.path).info?.hasCover == true)) {
+          continue;
         }
-        var own = other.info!.tags;
-        for (final o in other.offline.reversed) {
-          own = o.tags.overlaidWith(own);
-        }
-        final ok = await _write(path, own.overlaidWith(shared),
-            other.info!.hasCover ? null : c.cover,
+        final hasCover = card(ch.path).info?.hasCover ?? true;
+        final ok = await _write(ch.path, ch.after, hasCover ? null : cover,
             group: group, quiet: true);
         ok ? written++ : failed++;
       }
     }
     busy = false;
+    final n = written + 1;
     message = failed == 0
-        ? 'Album applied to ${written + 1} tracks'
-        : 'Album applied to ${written + 1} tracks — $failed could not be written';
+        ? 'Saved $n ${n == 1 ? 'track' : 'tracks'} of ${c.draft.album ?? 'this album'}'
+        : 'Saved $n tracks — $failed could not be written';
     await _advance();
     return written;
   }

@@ -6,6 +6,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../core/store.dart';
+import 'settings_screen.dart';
+import 'shelf.dart';
 import 'swipe_screen.dart';
 import 'tagger.dart';
 import 'theme.dart';
@@ -121,45 +123,11 @@ class _HomeScreenState extends State<HomeScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
-  Future<void> _editLastFmKey() async {
-    final settings = _settings!;
-    final controller = TextEditingController(text: settings.lastFmKey);
-    final key = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Last.fm API key'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Optional. Adds genre suggestions from Last.fm tags. '
-              'Get a free key at last.fm/api.',
-              style: TextStyle(color: Palette.textDim),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: controller,
-              decoration: const InputDecoration(labelText: 'API key'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(controller.text.trim()),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
-    if (key == null) return;
-    settings.lastFmKey = key;
-    await settings.save();
-    setState(() {});
+  Future<void> _openSettings() async {
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => SettingsScreen(settings: _settings!),
+    ));
+    if (mounted) setState(() {});
   }
 
   @override
@@ -168,11 +136,18 @@ class _HomeScreenState extends State<HomeScreen> {
     return Backdrop(
       child: Scaffold(
         appBar: AppBar(
-          title: const Text('mp3sorter',
-              style: TextStyle(fontWeight: FontWeight.w600)),
+          title: const Text('MP3 Sorter',
+              style: TextStyle(fontWeight: FontWeight.w700)),
+          actions: [
+            IconButton(
+              tooltip: 'Settings',
+              icon: const Icon(Icons.settings_outlined),
+              onPressed: settings == null ? null : _openSettings,
+            ),
+          ],
         ),
         body: settings == null
-            ? const Center(child: CircularProgressIndicator())
+            ? const CritterLoading()
             : ListView(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
                 children: [
@@ -198,13 +173,15 @@ class _HomeScreenState extends State<HomeScreen> {
                         const _Legend(
                             icon: Icons.arrow_upward,
                             color: Palette.batch,
-                            text: 'Up — save, and give the rest of the folder '
-                                'this album'),
+                            text: 'Up — save, and give the rest of its album '
+                                'the same album details'),
                         const SizedBox(height: 6),
                         const Text(
-                          'Only the fields you change are written. Covers '
-                          'and other tags already in a file are kept, and '
-                          'every save can be undone.',
+                          'Empty fields are filled from the folder, the '
+                          'filenames and the other tracks, each with where it '
+                          'came from. Only changed fields are written, other '
+                          'tags and covers are kept, and every save can be '
+                          'undone.',
                           style:
                               TextStyle(color: Palette.textDim, fontSize: 13),
                         ),
@@ -260,17 +237,31 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
                   ],
-                  const SizedBox(height: 16),
-                  ListTile(
-                    leading: const Icon(Icons.sell_outlined),
-                    title: const Text('Last.fm genres'),
-                    subtitle: Text(
-                      settings.lastFmKey.isEmpty
-                          ? 'Off — add an API key to get genre suggestions'
-                          : 'On',
-                      style: const TextStyle(color: Palette.textDim),
+                  if (settings.recentFolders.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 24),
+                      child: CritterState(
+                        mood: 'empty',
+                        title: 'No folders yet',
+                        message: 'Pick a folder of music above: an album, an '
+                            'artist, or the whole collection.',
+                        size: 90,
+                      ),
                     ),
-                    onTap: _editLastFmKey,
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        settings.onlineLookups ? Icons.cloud_done_outlined : Icons.cloud_off_outlined,
+                        size: 16,
+                        color: Palette.textDim,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        settings.onlineLookups ? 'Online lookups on' : 'Offline: online lookups are off',
+                        style: const TextStyle(color: Palette.textDim, fontSize: 12),
+                      ),
+                    ],
                   ),
                 ],
               ),

@@ -247,7 +247,8 @@ class Journal {
   }
 }
 
-/// Small settings: recent folders, the Last.fm key, subfolder scanning.
+/// Small settings: recent folders, the optional service keys, subfolder
+/// scanning, and how sure a suggestion must be to fill an empty field.
 class Settings {
   Settings(this._file);
   final File? _file;
@@ -256,6 +257,25 @@ class Settings {
   String lastFmKey = '';
   bool includeSubfolders = true;
   double volume = 0.5;
+
+  /// MusicBrainz searches and discography matching. Off until switched on
+  /// (Stagfoo manifesto: internet only when necessary, off by default); then
+  /// fetched once and cached, so it works offline again afterwards. Nothing
+  /// personal is sent: titles, artist and album names.
+  bool onlineLookups = false;
+
+  /// A suggestion fills an empty field on the card only at or above this
+  /// confidence. Below it, it is offered but not filled.
+  double autofillThreshold = 0.6;
+
+  /// Discogs personal access token (optional, from discogs.com/settings/developers).
+  String discogsToken = '';
+
+  /// AcoustID application key (optional, from acoustid.org/new-application),
+  /// and whether fingerprinting is switched on. Off by default: it decodes
+  /// the start of each track and sends a fingerprint of it to AcoustID.
+  String acoustIdKey = '';
+  bool acoustIdEnabled = false;
 
   static Future<Settings> load(Directory appDir) async {
     final s = Settings(File('${appDir.path}/settings.json'));
@@ -266,6 +286,11 @@ class Settings {
       s.lastFmKey = raw['lastFmKey'] as String? ?? '';
       s.includeSubfolders = raw['includeSubfolders'] as bool? ?? true;
       s.volume = (raw['volume'] as num?)?.toDouble() ?? 0.5;
+      s.onlineLookups = raw['onlineLookups'] as bool? ?? false;
+      s.autofillThreshold = ((raw['autofillThreshold'] as num?)?.toDouble() ?? 0.6).clamp(0.3, 0.99);
+      s.discogsToken = raw['discogsToken'] as String? ?? '';
+      s.acoustIdKey = raw['acoustIdKey'] as String? ?? '';
+      s.acoustIdEnabled = raw['acoustIdEnabled'] as bool? ?? false;
     }
     return s;
   }
@@ -284,6 +309,11 @@ class Settings {
       'lastFmKey': lastFmKey,
       'includeSubfolders': includeSubfolders,
       'volume': volume,
+      'onlineLookups': onlineLookups,
+      'autofillThreshold': autofillThreshold,
+      'discogsToken': discogsToken,
+      'acoustIdKey': acoustIdKey,
+      'acoustIdEnabled': acoustIdEnabled,
     });
   }
 }
