@@ -1,0 +1,1031 @@
+/// The state behind the swipe screen: the queue, the card being worked on,
+/// its suggestions, the player, and the write/undo plumbing.
+///
+/// Kept thin on purpose — every decision that can be made without a device
+/// (what changed, what a batch touches, how a filename reads) lives in
+/// `lib/core` and is tested there. This class sequences those calls.
+library;
+
+import 'dart:async';
+import 'dart:io';
+import 'dart:isolate';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:just_audio/just_audio.dart';
+
+import '../core/acoustid.dart';
+import '../core/batch.dart';
+import '../core/chromaprint.dart';
+import '../core/context.dart';
+import '../core/discogs.dart';
+import '../core/discography.dart';
+import '../core/evidence.dart';
+import '../core/folder_loader.dart';
+import '../core/fuzzy.dart';
+import '../core/guess.dart';
+import '../core/lastfm.dart';
+import '../core/library.dart';
+import '../core/musicbrainz.dart';
+import '../core/net.dart';
+import '../core/store.dart';
+import '../core/tag_io.dart';
+import '../core/tags.dart';
+
+// Background work goes through these top-level functions rather than
+// closures inside [Tagger]'s methods. A closure handed to Isolate.run carries
+// its whole enclosing context, and a context that holds `this` drags the
+// AudioPlayer along — which cannot cross an isolate boundary, and fails at
+// runtime, not at compile time.
+Future<int> _cleanTemps(String root) =>
+    Isolate.run(() => cleanStaleTemps(root));
+Future<TrackInfo> _readTrack(String path) =>
+    Isolate.run(() => readTrackInfo(path));
+Future<WriteResult> _writeTrack(String path, TagSet tags, CoverImage? cover) =>
+    Isolate.run(() => writeTagsAtomic(path, tags, cover: cover));
+const _decode = MethodChannel('mp3sorter/decode');
+
+/// Resample, fingerprint and compress, off the UI thread.
+Future<String> _fingerprintPcm(Uint8List pcm, int rate) => Isolate.run(() {
+  final samples = pcm.buffer.asInt16List(
+    pcm.offsetInBytes,
+    pcm.lengthInBytes ~/ 2,
+  );
+  return compressFingerprint(fingerprint(resampleTo11025(samples, rate)));
+});
+
+Future<FolderContext> _loadContext(FolderJob job) =>
+    Isolate.run(() => loadFolderContext(job));
+Future<List<TrackInfo>> _readTracks(List<String> paths) => Isolate.run(
+  () => [for (final p in paths) readTrackInfo(p, withCover: false)],
+);
+Future<WriteResult> _undoTrack(
+  String path,
+  Uint8List? block,
+  TagSet before,
+  int covers,
+) => Isolate.run(
+  () => undoWrite(
+    path,
+    originalTagBlock: block,
+    before: before,
+    coversBefore: covers,
+  ),
+);
+
+/// Where the cover on a card came from.
+enum CoverSource { embedded, folder, coverArtArchive }
+
+/// Everything known about one card.
+class CardData {
+  CardData(this.path);
+
+  final String path;
+  TrackInfo? info;
+  List<Candidate> offline = const [];
+  List<Candidate> online = const [];
+  List<Candidate> genres = const [];
+  LookupStatus? lookup;
+  bool lookingUp = false;
+
+  /// What will be written if the card is accepted.
+  TagSet draft = TagSet.empty;
+
+  /// The chip last tapped, for highlighting.
+  Candidate? chosen;
+
+  CoverImage? cover;
+  CoverSource? coverSource;
+  bool fetchingCover = false;
+
+  /// What everything known says about each field, with provenance.
+  TrackBeliefs? beliefs;
+
+  /// Fields filled from [beliefs] because the file had nothing there.
+  Map<Field, Belief> suggested = {};
+
+  /// Fields the file has where the evidence points elsewhere, strongly.
+  /// Offered on the card; never applied by themselves.
+  Map<Field, Belief> conflicts = {};
+
+  /// Fields the person typed or picked a chip for: suggestions leave these
+  /// alone from then on.
+  final Set<Field> touched = {};
+
+  /// What the fingerprint said, once asked (AcoustID, opt-in).
+  List<Evidence> acoustic = const [];
+
+  /// null: not tried; otherwise how the fingerprint lookup went.
+  LookupStatus? fingerprintStatus;
+  bool fingerprinting = false;
+
+  bool get loaded => info != null;
+
+  List<Candidate> get candidates {
+    final b = beliefs;
+    final guess = b?.asTags(minimum: 0.5);
+    final sure = b == null ? 0.0 : _overall(b);
+    return dedupeCandidates([
+      if (info != null && !info!.tags.isEmpty)
+        Candidate(
+          label: 'As tagged',
+          source: CandidateSource.current,
+          tags: info!.tags,
+        ),
+      if (guess != null && !guess.isEmpty)
+        Candidate(
+          label: 'Best guess · ${(sure * 100).round()}%',
+          source: CandidateSource.folder,
+          tags: guess,
+          score: 100,
+        ),
+      ...online,
+      ...offline,
+    ]);
+  }
+
+  /// The file will gain a cover it does not have.
+  bool get addsCover => cover != null && coverSource != CoverSource.embedded;
+}
+
+/// The mean confidence over the fields a guess fills, for its chip.
+double _overall(TrackBeliefs b) {
+  final ps = [
+    for (final f in Field.values)
+      if (b.best(f) != null && b.best(f)!.probability >= 0.5)
+        b.best(f)!.probability,
+  ];
+  return ps.isEmpty ? 0 : ps.reduce((a, c) => a + c) / ps.length;
+}
+
+/// A track's album as matched against a discography.
+class AlbumMatchState {
+  AlbumMatchState(this.paths);
+  final List<String> paths;
+  AlbumMatch? match;
+  bool running = false;
+  LookupStatus? status;
+}
+
+class Tagger extends ChangeNotifier {
+  Tagger({
+    required this.appDir,
+    required this.settings,
+    required this.journal,
+    required this.root,
+    required this.session,
+    required this.queue,
+    Fetcher? fetcher,
+  }) : _fetch = fetcher ?? httpFetcher() {
+    final cache = LookupCache(File('${appDir.path}/lookup_cache.json'));
+    // One pacer for everything that talks to musicbrainz.org: the limit is
+    // per client, not per kind of request.
+    final mbPacer = Pacer();
+    _mb = MusicBrainzLookup(
+      JsonClient(fetch: _fetch, cache: cache, pacer: mbPacer),
+    );
+    _disco = Discography(
+      fetch: _fetch,
+      cache: LookupCache(
+        File('${appDir.path}/discography_cache.json'),
+        maxEntries: 3000,
+      ),
+      pacer: mbPacer,
+    );
+    audioDirs = {for (final p in queue) dirOf(p)};
+    _lastFm = JsonClient(
+      fetch: _fetch,
+      cache: cache,
+      pacer: Pacer(interval: const Duration(milliseconds: 250)),
+    );
+    _cache = cache;
+  }
+
+  final Directory appDir;
+  final Settings settings;
+  final Journal journal;
+  final String root;
+  final Session session;
+
+  /// Every audio file under [root], in order. Never shrinks during a session;
+  /// done tracks are skipped over by [index] instead.
+  final List<String> queue;
+
+  final Fetcher _fetch;
+  late final MusicBrainzLookup _mb;
+  late final Discography _disco;
+  DiscogsLookup? _discogs;
+  late final Set<String> audioDirs;
+  final Map<String, FolderContext> _contexts = {};
+  final Map<String, Future<FolderContext>> _contextJobs = {};
+
+  /// Keyed by the first path of the album's cluster.
+  final Map<String, AlbumMatchState> _albums = {};
+  late final JsonClient _lastFm;
+  late final LookupCache _cache;
+  final Pacer _coverPacer = Pacer(interval: const Duration(milliseconds: 500));
+
+  final AudioPlayer player = AudioPlayer();
+  final Map<String, CardData> _cards = {};
+
+  int index = 0;
+  bool busy = false;
+  String? message;
+  bool offline = false;
+
+  /// Increments whenever the visible card changes, so the screen can reset
+  /// its drag state and the editor fields.
+  int cardEpoch = 0;
+
+  static Future<Tagger> open({
+    required Directory appDir,
+    required Settings settings,
+    required Journal journal,
+    required String root,
+  }) async {
+    // A write killed mid-way leaves only a stale hidden copy (the original
+    // is never touched until the final rename); tidy those away.
+    await _cleanTemps(root);
+    final session = await Session.load(appDir, root);
+    final queue = await scanFolder(root, recursive: settings.includeSubfolders);
+    final t = Tagger(
+      appDir: appDir,
+      settings: settings,
+      journal: journal,
+      root: root,
+      session: session,
+      queue: queue,
+    );
+    t.index = t._nextPending(0) ?? queue.length;
+    return t;
+  }
+
+  // ---- queue -------------------------------------------------------------
+
+  bool get finished => index >= queue.length;
+  String? get currentPath => finished ? null : queue[index];
+  CardData? get current => currentPath == null ? null : card(currentPath!);
+
+  int get doneCount =>
+      queue.where((p) => session.of(p) == TrackStatus.accepted).length;
+  int get skippedCount =>
+      queue.where((p) => session.of(p) == TrackStatus.skipped).length;
+  int get pendingCount => queue.where(session.isPending).length;
+
+  CardData card(String path) => _cards.putIfAbsent(path, () => CardData(path));
+
+  int? _nextPending(int from) {
+    for (var i = from; i < queue.length; i++) {
+      if (session.isPending(queue[i])) return i;
+    }
+    return null;
+  }
+
+  int? _prevPending(int before) {
+    for (var i = before - 1; i >= 0; i--) {
+      if (session.isPending(queue[i])) return i;
+    }
+    return null;
+  }
+
+  /// The pending tracks either side of the current one, for the peeking
+  /// cards in the carousel.
+  String? get previousPath {
+    final i = _prevPending(index);
+    return i == null ? null : queue[i];
+  }
+
+  String? get nextPath {
+    final i = _nextPending(index + 1);
+    return i == null ? null : queue[i];
+  }
+
+  /// Tracks a swipe-up would apply the album to: the rest of the current
+  /// card's album, in its folder. Empty until the folder has been read, so a
+  /// batch can never reach past the album.
+  List<int> get batchIndexes {
+    final path = currentPath;
+    if (path == null) return const [];
+    final ctx = _contexts[dirOf(path)];
+    if (ctx == null) return const [];
+    final mates = ctx.albumMates(path).toSet();
+    return batchTargets(
+      queue,
+      index,
+      session.isPending,
+      sameAlbum: mates.contains,
+    );
+  }
+
+  /// The folder context for [path]'s folder, if it has been read.
+  FolderContext? contextOf(String path) => _contexts[dirOf(path)];
+
+  /// The discography match for [path]'s album, if any.
+  AlbumMatchState? albumOf(String path) {
+    for (final a in _albums.values) {
+      if (a.paths.contains(path)) return a;
+    }
+    return null;
+  }
+
+  // ---- loading a card ----------------------------------------------------
+
+  Future<void> start() async {
+    await _show();
+  }
+
+  Future<void> _show() async {
+    cardEpoch++;
+    message = null;
+    notifyListeners();
+    final path = currentPath;
+    if (path == null) {
+      await player.stop();
+      return;
+    }
+    unawaited(_play(path));
+    await _load(path, primary: true);
+    // Warm up the next two cards — reading tags and a cached lookup are
+    // cheap, and the swipe after this one then shows a full card at once.
+    var i = index;
+    for (var n = 0; n < 2; n++) {
+      final next = _nextPending(i + 1);
+      if (next == null) break;
+      i = next;
+      unawaited(_load(queue[next], primary: false));
+    }
+  }
+
+  Future<void> _play(String path) async {
+    try {
+      await player.setFilePath(path);
+      await player.setVolume(settings.volume);
+      await player.play();
+    } catch (_) {
+      // An undecodable file still deserves a card — the tags may be what
+      // needs fixing — so a playback failure is not fatal.
+    }
+  }
+
+  Future<void> _load(String path, {required bool primary}) async {
+    final c = card(path);
+    if (!c.loaded) {
+      c.info = await _readTrack(path);
+      c.offline = offlineCandidates(
+        filePath: path,
+        root: root,
+      ).where((x) => x.source == CandidateSource.filename).toList();
+      c.draft = c.info!.tags;
+      final ctx = await _contextFor(dirOf(path));
+      _applyBeliefs(c, ctx);
+      unawaited(_matchAlbum(ctx, path));
+      if (c.info!.cover != null) {
+        c.cover = c.info!.cover;
+        c.coverSource = CoverSource.embedded;
+      } else {
+        final fc = await folderCover(dirOf(path));
+        if (fc != null) {
+          c.cover = fc;
+          c.coverSource = CoverSource.folder;
+        }
+      }
+      if (_isCurrent(path)) notifyListeners();
+    }
+    if (c.lookup == null && !c.lookingUp) {
+      await _lookup(c);
+    }
+    if (primary) unawaited(_maybeFingerprint(c));
+  }
+
+  bool _isCurrent(String path) => currentPath == path;
+
+  Future<FolderContext> _contextFor(String dir) async {
+    final have = _contexts[dir];
+    if (have != null) return have;
+    final job = _contextJobs.putIfAbsent(dir, () {
+      final paths = [
+        for (final p in queue)
+          if (dirOf(p) == dir) p,
+      ];
+      return _loadContext(
+        FolderJob(root: root, dir: dir, paths: paths, audioDirs: audioDirs),
+      );
+    });
+    final ctx = await job;
+    _contexts[dir] = ctx;
+    return ctx;
+  }
+
+  /// Fills the card's empty fields from the evidence (at or above the
+  /// confidence threshold), and notes fields where the file disagrees with
+  /// strong evidence. Never touches a field the file already has, or one the
+  /// person edited.
+  void _applyBeliefs(CardData c, FolderContext ctx) {
+    final info = c.info;
+    if (info == null) return;
+    final album = albumOf(c.path)?.match;
+    final b = ctx.beliefsFor(
+      c.path,
+      extra: [...?album?.evidenceFor(c.path), ...c.acoustic],
+    );
+    c.beliefs = b;
+    final tags = info.tags.normalised();
+    var draft = c.draft;
+    final suggested = <Field, Belief>{};
+    final conflicts = <Field, Belief>{};
+    for (final f in Field.values) {
+      if (c.touched.contains(f)) continue;
+      final best = b.best(f);
+      final have = fieldOf(tags, f);
+      if (have == null) {
+        // Previously suggested values are re-decided from fresh evidence.
+        if (c.suggested.containsKey(f)) draft = withField(draft, f, null);
+        if (best != null && best.probability >= settings.autofillThreshold) {
+          draft = withField(draft, f, best.value);
+          suggested[f] = best;
+        }
+      } else if (best != null &&
+          best.probability >= 0.75 &&
+          !best.sources.contains(EvidenceSource.currentTag) &&
+          !_same(f, have, best.value)) {
+        conflicts[f] = best;
+      }
+    }
+    c.draft = draft;
+    c.suggested = suggested;
+    c.conflicts = conflicts;
+  }
+
+  bool _same(Field f, Object a, Object b) {
+    if (a is int || b is int) return a == b;
+    return f == Field.title
+        ? normaliseName(a as String) == normaliseName(b as String)
+        : sameName(a as String, b as String);
+  }
+
+  /// Matches the card's album against the artist's MusicBrainz
+  /// discography, once per album, in the background.
+  Future<void> _matchAlbum(FolderContext ctx, String path) async {
+    if (!settings.onlineLookups) return;
+    final mates = [path, ...ctx.albumMates(path)];
+    final isAlbum = ctx.role == FolderRole.album;
+    if (!isAlbum && mates.length < 2) return;
+    final key = ([...mates]..sort()).first;
+    final state = _albums.putIfAbsent(key, () => AlbumMatchState(mates));
+    if (state.running || state.match != null || state.status != null) return;
+    state.running = true;
+    final files = [
+      for (final f in ctx.files)
+        if (mates.contains(f.path)) f,
+    ];
+    // The album's artist and title, as the evidence has them now.
+    final beliefs = [for (final p in mates) ctx.beliefsFor(p)];
+    String? vote(Field f) {
+      final names = [
+        for (final b in beliefs)
+          if (b.best(f) != null) b.best(f)!.value as String,
+      ];
+      final cl = clusterNames(names);
+      return cl.isEmpty ? null : cl.first.best;
+    }
+
+    final ids = <String, int>{};
+    for (final p in mates) {
+      final id = ctx.albumIds[p];
+      if (id != null) ids.update(id, (v) => v + 1, ifAbsent: () => 1);
+    }
+    final yearB = beliefs.first.best(Field.year);
+    final m = await _disco.matchFolder(
+      files: files,
+      artistName:
+          vote(Field.albumArtist) ??
+          ctx.folderArtist ??
+          ctx.consensusArtist ??
+          vote(Field.artist),
+      albumName: isAlbum
+          ? (ctx.folderAlbum ?? vote(Field.album))
+          : vote(Field.album),
+      year: yearB?.value as int?,
+      albumIds:
+          (ids.entries.toList()..sort((a, b) => b.value.compareTo(a.value)))
+              .map((e) => e.key)
+              .toList(),
+    );
+    var found = m;
+    // Discogs, if the person gave a token, for what MusicBrainz didn't
+    // match well.
+    final artistName =
+        vote(Field.albumArtist) ??
+        ctx.folderArtist ??
+        ctx.consensusArtist ??
+        vote(Field.artist);
+    final albumName = isAlbum
+        ? (ctx.folderAlbum ?? vote(Field.album))
+        : vote(Field.album);
+    if ((found == null || found.confidence < 0.6) &&
+        settings.discogsToken.isNotEmpty &&
+        artistName != null &&
+        albumName != null) {
+      if (_discogs?.token != settings.discogsToken) {
+        _discogs = DiscogsLookup(
+          fetch: _fetch,
+          cache: _disco.cache,
+          token: settings.discogsToken,
+        );
+      }
+      final d = await _discogs!.matchFolder(
+        files: files,
+        artistName: artistName,
+        albumName: albumName,
+        year: yearB?.value as int?,
+      );
+      if (d != null && (found == null || d.confidence > found.confidence)) {
+        found = d;
+      }
+    }
+    state.running = false;
+    state.match = (found != null && found.confidence >= 0.35) ? found : null;
+    state.status = state.match != null
+        ? LookupStatus.ok
+        : (_disco.lastStatus ?? LookupStatus.noMatch);
+    unawaited(_disco.cache.save());
+    if (state.match != null) {
+      for (final p in mates) {
+        final c = _cards[p];
+        if (c != null && c.loaded) _applyBeliefs(c, ctx);
+      }
+      cardEpoch++;
+    }
+    notifyListeners();
+  }
+
+  /// Tries the discography again (after being offline).
+  Future<void> retryAlbum() async {
+    final path = currentPath;
+    if (path == null) return;
+    final a = albumOf(path);
+    if (a != null && !a.running) {
+      a.status = null;
+      a.match = null;
+    }
+    final ctx = _contexts[dirOf(path)];
+    if (ctx != null) await _matchAlbum(ctx, path);
+  }
+
+  /// Switches online lookups on or off from the swipe screen, and looks the
+  /// current card up straight away when switched on.
+  Future<void> setOnline(bool on) async {
+    settings.onlineLookups = on;
+    await settings.save();
+    notifyListeners();
+    if (!on) return;
+    final c = current;
+    if (c == null) return;
+    if (c.lookup == LookupStatus.noMatch && c.online.isEmpty) c.lookup = null;
+    final ctx = _contexts[dirOf(c.path)];
+    await Future.wait([
+      if (c.lookup == null && !c.lookingUp) _lookup(c),
+      if (ctx != null) retryAlbum(),
+    ]);
+  }
+
+  AcoustIdClient? _acoustId;
+
+  bool get canFingerprint =>
+      settings.onlineLookups &&
+      settings.acoustIdEnabled &&
+      settings.acoustIdKey.isNotEmpty;
+
+  /// Fingerprints the card when its title or artist is still unsure.
+  Future<void> _maybeFingerprint(CardData c) async {
+    if (!canFingerprint || c.fingerprintStatus != null || c.fingerprinting) {
+      return;
+    }
+    final b = c.beliefs;
+    final sure =
+        b != null &&
+        (b.best(Field.title)?.probability ?? 0) >= 0.85 &&
+        (b.best(Field.artist)?.probability ?? 0) >= 0.85;
+    if (sure) return;
+    await fingerprintCard(c);
+  }
+
+  /// Decodes the first two minutes on the phone, fingerprints them here, and
+  /// asks AcoustID. Public so the card's button can ask for it directly.
+  Future<void> fingerprintCard([CardData? card]) async {
+    final c = card ?? current;
+    if (c == null || !canFingerprint || c.fingerprinting) return;
+    c.fingerprinting = true;
+    if (_isCurrent(c.path)) notifyListeners();
+    try {
+      final r = await _decode.invokeMapMethod<String, Object?>('pcm', {
+        'path': c.path,
+        'seconds': 120,
+      });
+      final pcm = r?['pcm'] as Uint8List?;
+      final rate = r?['rate'] as int?;
+      if (pcm == null || rate == null || pcm.length < rate * 2 * 10) {
+        c.fingerprintStatus = LookupStatus.noMatch;
+      } else {
+        final fp = await _fingerprintPcm(pcm, rate);
+        if (_acoustId?.key != settings.acoustIdKey) {
+          _acoustId = AcoustIdClient(
+            fetch: _fetch,
+            cache: _cache,
+            key: settings.acoustIdKey,
+          );
+        }
+        final secs = c.info?.durationSeconds ?? pcm.length ~/ (rate * 2);
+        final matches = await _acoustId!.lookup(fp, secs);
+        c.acoustic = acoustIdEvidence(matches);
+        c.fingerprintStatus = c.acoustic.isNotEmpty
+            ? LookupStatus.ok
+            : (_acoustId!.lastStatus ?? LookupStatus.noMatch);
+        unawaited(_cache.save());
+      }
+    } catch (_) {
+      // No decoder for this file on this phone (or not on Android).
+      c.fingerprintStatus = LookupStatus.noMatch;
+    }
+    c.fingerprinting = false;
+    final ctx = _contexts[dirOf(c.path)];
+    if (ctx != null && c.acoustic.isNotEmpty) {
+      _applyBeliefs(c, ctx);
+      cardEpoch++;
+    }
+    if (_isCurrent(c.path)) notifyListeners();
+  }
+
+  /// Uses another value for one field (from the "why" sheet).
+  void useValue(Field f, Object? value) {
+    final c = current;
+    if (c == null) return;
+    c.draft = withField(c.draft, f, value);
+    c.touched.add(f);
+    c.suggested.remove(f);
+    c.conflicts.remove(f);
+    cardEpoch++;
+    notifyListeners();
+  }
+
+  Future<void> _lookup(CardData c) async {
+    if (!settings.onlineLookups) {
+      c.lookup = LookupStatus.noMatch;
+      return;
+    }
+    final fromName = c.offline.isEmpty ? TagSet.empty : c.offline.first.tags;
+    final terms = searchTerms(c.info?.tags ?? TagSet.empty, fromName);
+    if (terms == null) {
+      c.lookup = LookupStatus.noMatch;
+      return;
+    }
+    c.lookingUp = true;
+    if (_isCurrent(c.path)) notifyListeners();
+    final (status, found) = await _mb.candidates(
+      title: terms.title,
+      artist: terms.artist,
+      fileSeconds: c.info?.durationSeconds,
+    );
+    c.online = found;
+    c.lookup = status;
+    offline = status == LookupStatus.offline;
+
+    final artist = terms.artist;
+    if (settings.lastFmKey.isNotEmpty && artist != null) {
+      c.genres = await LastFmLookup(
+        _lastFm,
+        settings.lastFmKey,
+      ).genres(artist: artist, title: terms.title);
+    }
+    c.lookingUp = false;
+    unawaited(_cache.save());
+
+    // No cover anywhere yet: fetch the best match's, so it can be embedded.
+    if (c.cover == null && found.isNotEmpty) {
+      await _fetchCover(
+        c,
+        found.firstWhere((x) => x.releaseId != null, orElse: () => found.first),
+      );
+    }
+    if (_isCurrent(c.path)) notifyListeners();
+  }
+
+  Future<void> _fetchCover(CardData c, Candidate cand) async {
+    if (cand.releaseId == null && cand.releaseGroupId == null) return;
+    c.fetchingCover = true;
+    if (_isCurrent(c.path)) notifyListeners();
+    final cacheDir = Directory('${appDir.path}/covers');
+    final key = cand.releaseId ?? cand.releaseGroupId!;
+    final cached = File('${cacheDir.path}/$key.img');
+    Uint8List? bytes;
+    try {
+      if (await cached.exists()) {
+        bytes = await cached.readAsBytes();
+      } else {
+        for (final url in [
+          if (cand.releaseId != null) releaseCoverUrl(cand.releaseId!),
+          if (cand.releaseGroupId != null)
+            releaseGroupCoverUrl(cand.releaseGroupId!),
+        ]) {
+          await _coverPacer.wait();
+          final r = await _fetch(url);
+          if (r.ok && sniffImageType(r.bytes) != null) {
+            bytes = r.bytes;
+            await cacheDir.create(recursive: true);
+            await cached.writeAsBytes(bytes);
+            break;
+          }
+        }
+      }
+    } catch (_) {
+      // Offline or the archive is slow: the card simply has no cover yet.
+    }
+    final type = bytes == null ? null : sniffImageType(bytes);
+    if (bytes != null &&
+        type != null &&
+        c.coverSource != CoverSource.embedded) {
+      c.cover = CoverImage(bytes, type);
+      c.coverSource = CoverSource.coverArtArchive;
+    }
+    c.fetchingCover = false;
+    if (_isCurrent(c.path)) notifyListeners();
+  }
+
+  /// Retries a lookup that failed because the network was down.
+  Future<void> retryLookup() async {
+    final c = current;
+    if (c == null) return;
+    c.lookup = null;
+    await _lookup(c);
+  }
+
+  // ---- editing -----------------------------------------------------------
+
+  void choose(Candidate cand) {
+    final c = current;
+    if (c == null) return;
+    c.chosen = cand;
+    c.draft = c.draft.overlaidWith(cand.tags);
+    for (final f in Field.values) {
+      if (fieldOf(cand.tags.normalised(), f) != null) {
+        c.touched.add(f);
+        c.suggested.remove(f);
+        c.conflicts.remove(f);
+      }
+    }
+    cardEpoch++; // the editor fields re-read the draft
+    notifyListeners();
+    if (c.coverSource != CoverSource.embedded &&
+        cand.source == CandidateSource.musicBrainz) {
+      // A different release may have a different cover; follow the choice.
+      unawaited(_fetchCover(c, cand));
+    }
+  }
+
+  void edit(TagSet Function(TagSet) change) {
+    final c = current;
+    if (c == null) return;
+    final before = c.draft;
+    c.draft = change(c.draft);
+    for (final f in Field.values) {
+      if (fieldOf(before, f) != fieldOf(c.draft, f)) {
+        c.touched.add(f);
+        c.suggested.remove(f);
+        c.conflicts.remove(f);
+      }
+    }
+    // No notify: the text field already shows what was typed, and a rebuild
+    // per keystroke would fight the cursor.
+  }
+
+  // ---- playback ----------------------------------------------------------
+
+  Future<void> togglePlay() async {
+    if (player.playing) {
+      await player.pause();
+    } else {
+      await player.play();
+    }
+    notifyListeners();
+  }
+
+  Future<void> setVolume(double v) async {
+    settings.volume = v;
+    await player.setVolume(v);
+    unawaited(settings.save());
+    notifyListeners();
+  }
+
+  // ---- the three swipes --------------------------------------------------
+
+  /// Swipe right: write the draft (and the cover, if the file had none).
+  Future<void> accept() async {
+    final c = current;
+    if (c == null || busy) return;
+    busy = true;
+    notifyListeners();
+    final ok = await _write(
+      c.path,
+      c.draft,
+      c.addsCover ? c.cover : null,
+      group: journal.newId(),
+    );
+    busy = false;
+    if (ok) await _advance();
+    notifyListeners();
+  }
+
+  /// Swipe left: leave the file alone and move on.
+  Future<void> skip() async {
+    final path = currentPath;
+    if (path == null || busy) return;
+    session.set(path, TrackStatus.skipped);
+    unawaited(session.save());
+    await _advance();
+  }
+
+  /// What a swipe-up would do to each of the rest of the album: their own
+  /// suggestions on empty fields, plus this card's album fields where they
+  /// have none (or everywhere, with [replaceDifferent]).
+  Future<List<BatchChange>> planBatchFor({
+    bool replaceDifferent = false,
+  }) async {
+    final c = current;
+    if (c == null) return const [];
+    final targets = [for (final i in batchIndexes) queue[i]];
+    final unread = [
+      for (final p in targets)
+        if (!card(p).loaded) p,
+    ];
+    if (unread.isNotEmpty) {
+      final infos = await _readTracks(unread);
+      for (final i in infos) {
+        card(i.path).info = i;
+      }
+    }
+    final ctx = _contexts[dirOf(c.path)];
+    final album = albumOf(c.path)?.match;
+    final now = <String, TagSet>{};
+    final own = <String, TagSet>{};
+    for (final p in targets) {
+      final o = card(p);
+      now[p] = o.info!.tags;
+      if (ctx != null) {
+        final b = ctx.beliefsFor(p, extra: album?.evidenceFor(p) ?? const []);
+        // Per-track fields only: the album-level ones come from this card.
+        final t = b.asTags(minimum: settings.autofillThreshold);
+        own[p] = TagSet(
+          artist: t.artist,
+          title: t.title,
+          trackNumber: t.trackNumber,
+        );
+      }
+    }
+    return planBatch(
+      shared: c.draft.albumFields(),
+      current: now,
+      own: own,
+      replaceDifferent: replaceDifferent,
+    );
+  }
+
+  /// Swipe up: save this card, then the planned changes to the rest of its
+  /// album, as one undoable group. [plan] is what the review sheet
+  /// approved; without one, the default plan (fill empty fields only).
+  Future<int> batch({List<BatchChange>? plan}) async {
+    final c = current;
+    if (c == null || busy) return 0;
+    final changes = plan ?? await planBatchFor();
+    busy = true;
+    notifyListeners();
+    final group = journal.newId();
+    var written = 0;
+    var failed = 0;
+    final cover = c.cover;
+    if (await _write(
+      c.path,
+      c.draft,
+      c.addsCover ? cover : null,
+      group: group,
+    )) {
+      for (final ch in changes) {
+        if (ch.isNoop &&
+            (cover == null || card(ch.path).info?.hasCover == true)) {
+          continue;
+        }
+        final hasCover = card(ch.path).info?.hasCover ?? true;
+        final ok = await _write(
+          ch.path,
+          ch.after,
+          hasCover ? null : cover,
+          group: group,
+          quiet: true,
+        );
+        ok ? written++ : failed++;
+      }
+    }
+    busy = false;
+    final n = written + 1;
+    message = failed == 0
+        ? 'Saved $n ${n == 1 ? 'track' : 'tracks'} of ${c.draft.album ?? 'this album'}'
+        : 'Saved $n tracks — $failed could not be written';
+    await _advance();
+    return written;
+  }
+
+  Future<bool> _write(
+    String path,
+    TagSet tags,
+    CoverImage? cover, {
+    required String group,
+    bool quiet = false,
+  }) async {
+    final result = await _writeTrack(path, tags, cover);
+    if (!result.ok) {
+      session.set(path, TrackStatus.failed);
+      unawaited(session.save());
+      if (!quiet) message = "Couldn't save: ${result.error}";
+      return false;
+    }
+    await journal.record(
+      group: group,
+      path: path,
+      before: result.before!,
+      coversBefore: result.coversBefore,
+      originalTagBlock: result.originalTagBlock,
+      noop: result.unchanged,
+    );
+    session.set(path, TrackStatus.accepted);
+    unawaited(session.save());
+    // The card's view of the file is now stale.
+    _cards.remove(path);
+    return true;
+  }
+
+  Future<void> _advance() async {
+    index = _nextPending(index + 1) ?? _nextPending(0) ?? queue.length;
+    await _show();
+  }
+
+  // ---- undo --------------------------------------------------------------
+
+  bool get canUndo => journal.entries.isNotEmpty;
+
+  /// Undoes the last save (or the whole last batch), and brings its first
+  /// track back as the current card.
+  Future<void> undo() async {
+    final group = journal.lastGroup();
+    if (group.isEmpty || busy) return;
+    busy = true;
+    notifyListeners();
+    var failed = 0;
+    String? first;
+    for (final e in group) {
+      final block = await journal.blockOf(e);
+      final path = e.path;
+      final before = e.before;
+      final covers = e.coversBefore;
+      // A track accepted as it was had nothing written; undoing it only puts
+      // it back in the queue.
+      final r = e.noop
+          ? WriteResult.ok(before: before, coversBefore: covers)
+          : await _undoTrack(path, block, before, covers);
+      if (r.ok) {
+        await journal.remove(e);
+        session.set(path, TrackStatus.pending);
+        _cards.remove(path);
+        first = path;
+      } else {
+        failed++;
+      }
+    }
+    await session.save();
+    busy = false;
+    message = failed == 0
+        ? 'Undone'
+        : '$failed could not be undone — the file changed since?';
+    final i = first == null ? -1 : queue.indexOf(first);
+    if (i >= 0) index = i;
+    await _show();
+  }
+
+  /// Brings back the last skipped track before the current one.
+  Future<void> back() async {
+    for (var i = index - 1; i >= 0; i--) {
+      if (session.of(queue[i]) == TrackStatus.skipped) {
+        session.set(queue[i], TrackStatus.pending);
+        unawaited(session.save());
+        index = i;
+        await _show();
+        return;
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    player.dispose();
+    unawaited(_cache.save());
+    super.dispose();
+  }
+}
