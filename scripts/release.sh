@@ -38,11 +38,23 @@ tag="$next_version"
 # arm64-only, not the universal multi-ABI APK: arm64-v8a covers every real
 # Android device from the last ~8 years, and this is a personal sideload.
 apk_path="build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
+# The Play bundle, signed with the upload key (see scripts/play-bundle.sh).
+# Attached under a versioned name so a downloaded .aab says what it is.
+aab_built="build/app/outputs/bundle/release/app-release.aab"
+aab_path="build/release/$app_name-$next_version.aab"
 
 echo "==> $app_name $current_version -> $next_version"
 
 if gh release view "$tag" >/dev/null 2>&1; then
   echo "!! Release $tag already exists; bump past it or delete it first." >&2
+  exit 1
+fi
+
+# The AAB needs the upload key. Checked before anything changes, so a missing
+# key stops the release here rather than after the version bump.
+if [ ! -f android/key.properties ]; then
+  echo "!! android/key.properties is missing, so the AAB can't be signed;" >&2
+  echo "!! see the top of scripts/play-bundle.sh." >&2
   exit 1
 fi
 
@@ -56,6 +68,39 @@ flutter pub get
 flutter analyze
 flutter test
 flutter build apk --release --target-platform android-arm64 --split-per-abi
+# Removed first, so a failed bundle build can't leave an earlier AAB to ship.
+# set -e stops the script if this build fails: before the commit, the push and
+# the release, so nothing publishes.
+rm -f "$aab_built" "$aab_path"
+flutter build appbundle --release -PplayUpload=true
+
+# The AAB must be this version too, and signed with the upload key, not the
+# debug key: Play rejects a bundle signed with anything else. Checked here,
+# before anything is committed or pushed. Its manifest is protobuf, which
+# aapt2 badging can't read, so the version is matched as a string; the rm
+# before the build already rules out a stale file.
+manifest=$(unzip -p "$aab_built" base/manifest/AndroidManifest.xml | tr -c '[:print:]' '\n')
+# A here-string, not a pipe: grep -q exits at its first match, and under
+# pipefail the writer's SIGPIPE would fail a check that had passed.
+if ! grep -qF "$next_version" <<<"$manifest"; then
+  echo "!! AAB manifest doesn't contain version $next_version." >&2
+  exit 1
+fi
+keytool_bin=$(command -v keytool || echo "${JAVA_HOME:-}/bin/keytool")
+store_file=$(sed -n 's/^storeFile=//p' android/key.properties)
+key_alias=$(sed -n 's/^keyAlias=//p' android/key.properties)
+# Handed over through the environment so the password never shows in ps.
+upload_cert=$(STORE_PASS=$(sed -n 's/^storePassword=//p' android/key.properties) \
+  "$keytool_bin" -list -v -keystore "$store_file" -alias "$key_alias" -storepass:env STORE_PASS \
+  | sed -n 's/^[[:space:]]*SHA256: //p' | sed -n 1p)
+aab_cert=$("$keytool_bin" -printcert -jarfile "$aab_built" | sed -n 's/^[[:space:]]*SHA256: //p' | sed -n 1p)
+if [ -z "$upload_cert" ] || [ "$aab_cert" != "$upload_cert" ]; then
+  echo "!! AAB isn't signed with the upload key (AAB: ${aab_cert:-none})." >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$aab_path")"
+cp "$aab_built" "$aab_path"
+echo "==> AAB verified as $next_version, upload key $aab_cert"
 
 # Everything, not just the pubspec. Committing the version alone leaves the
 # source of the release only in the working tree: the APK was built from it, so
@@ -94,7 +139,7 @@ else
   echo "!! aapt2 not found; cannot verify the APK matches $next_version." >&2
 fi
 
-gh release create "$tag" "$apk_path" \
+gh release create "$tag" "$apk_path" "$aab_path" \
   --title "$app_name $next_version" \
   --notes "$(git log -1 --pretty=%s)" \
   --target "$(git rev-parse HEAD)"

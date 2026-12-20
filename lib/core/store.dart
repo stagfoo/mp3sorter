@@ -181,6 +181,7 @@ class Journal {
     required int coversBefore,
     Uint8List? originalTagBlock,
     bool noop = false,
+    bool save = true,
   }) async {
     final id = newId();
     String? blockFile;
@@ -205,7 +206,10 @@ class Journal {
       final old = entries.removeAt(0);
       await _deleteBlock(old);
     }
-    await save();
+    // A batch saves the index every few tracks instead of after each one:
+    // the index is rewritten whole, and per track that made a long batch
+    // slow down as it went.
+    if (save) await this.save();
     return entry;
   }
 

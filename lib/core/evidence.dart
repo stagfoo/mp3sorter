@@ -59,6 +59,10 @@ enum EvidenceSource {
   /// This file's name on its own.
   filename('Filename', 0.6, offline: true),
 
+  /// The album artist left empty is kept the same as the track's artist, so
+  /// a music app files the album under one name.
+  sameAsArtist('Same as the artist', 0.9, offline: true),
+
   /// The artist's MusicBrainz discography, matched by tracklist.
   discography('MusicBrainz discography', 0.9),
 

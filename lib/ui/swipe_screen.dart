@@ -71,6 +71,18 @@ class _SwipeScreenState extends State<SwipeScreen> {
     if (mounted) setState(() {});
   }
 
+  Future<void> _skipFolder() async {
+    final messenger = ScaffoldMessenger.of(context);
+    final skipped = await t.skipFolder();
+    if (skipped.isEmpty || !mounted) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Text('Skipped ${_tracks(skipped.length)} in this folder'),
+        action: SnackBarAction(label: 'Bring back', onPressed: () => t.unskip(skipped)),
+      ));
+  }
+
   // ---- swiping -----------------------------------------------------------
 
   // The card's drag, fling, fly-out and spring-back are SfSwipeCard's
@@ -200,11 +212,17 @@ class _SwipeScreenState extends State<SwipeScreen> {
                 onSelected: (v) {
                   if (v == 'back') t.back();
                   if (v == 'keys') _showKeys();
+                  if (v == 'folder') _skipFolder();
                 },
-                itemBuilder: (_) => const [
-                  PopupMenuItem(
+                itemBuilder: (_) => [
+                  if (!t.finished && t.waitingInFolder.isNotEmpty)
+                    PopupMenuItem(
+                        value: 'folder',
+                        child: Text('Skip this folder '
+                            '(${_tracks(t.waitingInFolder.length)} waiting)')),
+                  const PopupMenuItem(
                       value: 'back', child: Text('Bring back last skipped')),
-                  PopupMenuItem(value: 'keys', child: Text('Keyboard shortcuts')),
+                  const PopupMenuItem(value: 'keys', child: Text('Keyboard shortcuts')),
                 ],
               ),
             ],
@@ -292,6 +310,18 @@ class _SwipeScreenState extends State<SwipeScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: _Scrubber(tagger: t),
           ),
+          if (t.batchProgress case (final done, final all))
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 4, 24, 4),
+              child: Column(
+                children: [
+                  LinearProgressIndicator(value: all == 0 ? null : done / all),
+                  const SizedBox(height: 4),
+                  Text('Saving $done of $all…',
+                      style: const TextStyle(color: Palette.textDim, fontSize: 12)),
+                ],
+              ),
+            ),
           _controls(c),
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
@@ -646,6 +676,18 @@ class _SwipeScreenState extends State<SwipeScreen> {
     if (fp != null) {
       body = body == null ? fp : Column(children: [body, const SizedBox(height: 6), fp]);
     }
+    if (t.prepProgress case (final done, final all)) {
+      final prep = Row(children: [
+        const Icon(Icons.download_for_offline_outlined, size: 18, color: Palette.textDim),
+        const SizedBox(width: 8),
+        Expanded(
+            child: Text(
+                'Matching albums ahead: folder ${done + 1} of $all'
+                '${t.prepMatched > 0 ? ' · ${t.prepMatched} matched' : ''}',
+                style: const TextStyle(color: Palette.textDim, fontSize: 12))),
+      ]);
+      body = body == null ? prep : Column(children: [body, const SizedBox(height: 6), prep]);
+    }
     if (body == null) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
@@ -955,6 +997,25 @@ class _EditorState extends State<_Editor> {
     'genre': TextEditingController(text: widget.draft.genre ?? ''),
   };
 
+  /// Album artist follows the artist while it is empty or the same, so a
+  /// music app files the album under one name; typing a different album
+  /// artist (a compilation's "Various Artists") unlinks it.
+  late bool _linked = widget.draft.albumArtist == null ||
+      widget.draft.albumArtist == widget.draft.artist;
+
+  void _changed(String key, String v) {
+    if (key == 'artist' && _linked) {
+      _c['albumArtist']!.text = v;
+      widget.onChanged((d) => _rebuild(_rebuild(d, 'artist', v), 'albumArtist', v));
+      return;
+    }
+    if (key == 'albumArtist') {
+      _linked = v.trim().isEmpty || v.trim() == _c['artist']!.text.trim();
+      setState(() {});
+    }
+    widget.onChanged((d) => _rebuild(d, key, v));
+  }
+
   @override
   void dispose() {
     for (final c in _c.values) {
@@ -1002,6 +1063,9 @@ class _EditorState extends State<_Editor> {
     } else if (con != null) {
       helper = '${con.reasons.first} says "${con.value}" (${(con.probability * 100).round()}%)';
     }
+    if (key == 'albumArtist' && _linked && _c['artist']!.text.trim().isNotEmpty) {
+      helper = '${helper == null ? '' : '$helper\n'}Follows the artist, so the album sorts together';
+    }
     return TextField(
       controller: _c[key],
       keyboardType: number ? TextInputType.number : TextInputType.text,
@@ -1023,7 +1087,7 @@ class _EditorState extends State<_Editor> {
                 onPressed: () => widget.onWhy(f),
               ),
       ),
-      onChanged: (v) => widget.onChanged((d) => _rebuild(d, key, v)),
+      onChanged: (v) => _changed(key, v),
     );
   }
 

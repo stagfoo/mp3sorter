@@ -230,6 +230,9 @@ class Tagger extends ChangeNotifier {
 
   int index = 0;
   bool busy = false;
+
+  /// While a swipe-up batch writes: (tracks done, tracks in all).
+  (int, int)? batchProgress;
   String? message;
   bool offline = false;
 
@@ -330,8 +333,58 @@ class Tagger extends ChangeNotifier {
 
   // ---- loading a card ----------------------------------------------------
 
+  // ---- matching the whole folder up front ---------------------------------
+
+  /// While [prepareAlbums] runs: (folders done, folders in all).
+  (int, int)? prepProgress;
+
+  /// Albums matched so far by [prepareAlbums].
+  int prepMatched = 0;
+  int _prepRun = 0;
+  bool _prepping = false;
+  bool _disposed = false;
+
+  /// Matches every album in the opened folder against its artist's
+  /// discography, nearest first, so a card's match is ready when it comes up
+  /// rather than fetched then. Runs only while online lookups are on (the
+  /// person switched them on: that is the trigger) and stops as soon as
+  /// they go off. Every answer lands in the lookup cache, so a second visit
+  /// costs nothing.
+  Future<void> prepareAlbums() async {
+    if (!settings.onlineLookups || _prepping || _disposed) return;
+    _prepping = true;
+    final run = ++_prepRun;
+    final order = <String>[];
+    final seen = <String>{};
+    for (var k = 0; k < queue.length; k++) {
+      final d = dirOf(queue[(index + k) % queue.length]);
+      if (seen.add(d)) order.add(d);
+    }
+    prepMatched = 0;
+    bool stopped() => !settings.onlineLookups || run != _prepRun || _disposed;
+    try {
+      for (var i = 0; i < order.length && !stopped(); i++) {
+        prepProgress = (i, order.length);
+        notifyListeners();
+        final ctx = await _contextFor(order[i]);
+        for (final cl in ctx.clusters) {
+          if (stopped()) break;
+          if (ctx.role != FolderRole.album && cl.length < 2) continue;
+          if (!cl.any(session.isPending)) continue;
+          await _matchAlbum(ctx, cl.first);
+          if (albumOf(cl.first)?.match != null) prepMatched++;
+        }
+      }
+    } finally {
+      _prepping = false;
+      prepProgress = null;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
   Future<void> start() async {
     await _show();
+    unawaited(prepareAlbums());
   }
 
   Future<void> _show() async {
@@ -451,9 +504,43 @@ class Tagger extends ChangeNotifier {
         conflicts[f] = best;
       }
     }
+    // Album artist left empty follows the artist, so the album is filed
+    // under one name in a music app; not on a compilation, where the
+    // tracks' artists differ.
+    final artist = draft.artist;
+    if (artist != null &&
+        draft.albumArtist == null &&
+        !c.touched.contains(Field.albumArtist) &&
+        !_variousArtists(ctx, c.path, artist)) {
+      draft = withField(draft, Field.albumArtist, artist);
+      final from = suggested[Field.artist];
+      suggested[Field.albumArtist] = Belief(
+        Field.albumArtist,
+        artist,
+        [
+          Evidence(Field.albumArtist, artist, EvidenceSource.sameAsArtist,
+              note: 'kept the same as the artist, so the album sorts together'),
+          ...?from?.support,
+        ],
+        from?.probability ?? EvidenceSource.sameAsArtist.reliability,
+      );
+    }
     c.draft = draft;
     c.suggested = suggested;
     c.conflicts = conflicts;
+  }
+
+  /// Whether [path]'s album mates are tagged with artists other than
+  /// [artist] (a compilation), going by what their files say.
+  bool _variousArtists(FolderContext ctx, String path, String artist) {
+    var other = 0, same = 0;
+    for (final m in ctx.albumMates(path)) {
+      for (final e in ctx.evidence[m] ?? const <Evidence>[]) {
+        if (e.field != Field.artist || e.source != EvidenceSource.currentTag) continue;
+        sameName(e.value as String, artist) ? same++ : other++;
+      }
+    }
+    return other >= 2 && other > same;
   }
 
   bool _same(Field f, Object a, Object b) {
@@ -556,7 +643,7 @@ class Tagger extends ChangeNotifier {
       }
       cardEpoch++;
     }
-    notifyListeners();
+    if (!_disposed) notifyListeners();
   }
 
   /// Tries the discography again (after being offline).
@@ -587,6 +674,7 @@ class Tagger extends ChangeNotifier {
       if (c.lookup == null && !c.lookingUp) _lookup(c),
       if (ctx != null) retryAlbum(),
     ]);
+    unawaited(prepareAlbums());
   }
 
   AcoustIdClient? _acoustId;
@@ -886,6 +974,7 @@ class Tagger extends ChangeNotifier {
       current: now,
       own: own,
       replaceDifferent: replaceDifferent,
+      artist: c.draft.artist,
     );
   }
 
@@ -902,28 +991,41 @@ class Tagger extends ChangeNotifier {
     var written = 0;
     var failed = 0;
     final cover = c.cover;
+    batchProgress = (0, changes.length + 1);
+    notifyListeners();
     if (await _write(
       c.path,
       c.draft,
       c.addsCover ? cover : null,
       group: group,
     )) {
+      var done = 1;
       for (final ch in changes) {
         if (ch.isNoop &&
             (cover == null || card(ch.path).info?.hasCover == true)) {
-          continue;
+          // Nothing to write, but it is on the album that was just saved:
+          // done, not waiting. Left pending, these came back as cards.
+          session.set(ch.path, TrackStatus.accepted);
+        } else {
+          final hasCover = card(ch.path).info?.hasCover ?? true;
+          final ok = await _write(
+            ch.path,
+            ch.after,
+            hasCover ? null : cover,
+            group: group,
+            quiet: true,
+            saveIndex: done % 10 == 0,
+          );
+          ok ? written++ : failed++;
         }
-        final hasCover = card(ch.path).info?.hasCover ?? true;
-        final ok = await _write(
-          ch.path,
-          ch.after,
-          hasCover ? null : cover,
-          group: group,
-          quiet: true,
-        );
-        ok ? written++ : failed++;
+        done++;
+        batchProgress = (done, changes.length + 1);
+        notifyListeners();
       }
+      await journal.save();
+      await session.save();
     }
+    batchProgress = null;
     busy = false;
     final n = written + 1;
     message = failed == 0
@@ -939,11 +1041,12 @@ class Tagger extends ChangeNotifier {
     CoverImage? cover, {
     required String group,
     bool quiet = false,
+    bool saveIndex = true,
   }) async {
     final result = await _writeTrack(path, tags, cover);
     if (!result.ok) {
       session.set(path, TrackStatus.failed);
-      unawaited(session.save());
+      if (saveIndex) unawaited(session.save());
       if (!quiet) message = "Couldn't save: ${result.error}";
       return false;
     }
@@ -954,9 +1057,10 @@ class Tagger extends ChangeNotifier {
       coversBefore: result.coversBefore,
       originalTagBlock: result.originalTagBlock,
       noop: result.unchanged,
+      save: saveIndex,
     );
     session.set(path, TrackStatus.accepted);
-    unawaited(session.save());
+    if (saveIndex) unawaited(session.save());
     // The card's view of the file is now stale.
     _cards.remove(path);
     return true;
@@ -1010,6 +1114,42 @@ class Tagger extends ChangeNotifier {
   }
 
   /// Brings back the last skipped track before the current one.
+  /// The waiting tracks in the current card's folder (this card included).
+  List<String> get waitingInFolder {
+    final path = currentPath;
+    if (path == null) return const [];
+    final dir = dirOf(path);
+    return [
+      for (final p in queue)
+        if (dirOf(p) == dir && session.isPending(p)) p
+    ];
+  }
+
+  /// Skips every waiting track in the current card's folder and moves on to
+  /// the next folder. Returns what was skipped, for [unskip].
+  Future<List<String>> skipFolder() async {
+    if (busy) return const [];
+    final skipped = waitingInFolder;
+    for (final p in skipped) {
+      session.set(p, TrackStatus.skipped);
+    }
+    await session.save();
+    await _advance();
+    return skipped;
+  }
+
+  /// Brings back tracks [skipFolder] skipped, and shows the first of them.
+  Future<void> unskip(List<String> paths) async {
+    if (paths.isEmpty) return;
+    for (final p in paths) {
+      if (session.of(p) == TrackStatus.skipped) session.set(p, TrackStatus.pending);
+    }
+    await session.save();
+    final i = queue.indexOf(paths.first);
+    if (i >= 0) index = i;
+    await _show();
+  }
+
   Future<void> back() async {
     for (var i = index - 1; i >= 0; i--) {
       if (session.of(queue[i]) == TrackStatus.skipped) {
@@ -1024,6 +1164,7 @@ class Tagger extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     player.dispose();
     unawaited(_cache.save());
     super.dispose();

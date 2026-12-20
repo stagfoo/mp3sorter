@@ -170,6 +170,20 @@ void main() {
       expect(File(path).readAsBytesSync(), orig);
     });
 
+    test('a track number the library cannot parse is read, and a save sticks', () {
+      // TRACKNUMBER="3 of 12": the library's int.parse throws and fails
+      // the whole read; the app's own parser reads it.
+      final path = put('odd.opus', File('test/fixtures/odd_track.opus').readAsBytesSync());
+      final info = readTrackInfo(path);
+      expect(info.readError, isNull);
+      expect(info.tags.title, 'Odd');
+      expect(info.tags.trackNumber, 3);
+      final r = writeTagsAtomic(path, info.tags.overlaidWith(const TagSet(album: 'Al', trackNumber: 5)));
+      expect(r.ok, isTrue, reason: r.error);
+      expect(readTrackInfo(path).tags.trackNumber, 5);
+      expect(readTrackInfo(path).tags.album, 'Al');
+    });
+
     test('a damaged Ogg header is refused and the file kept', () {
       final orig = File('test/fixtures/tiny.opus').readAsBytesSync();
       final broken = Uint8List.fromList(orig.sublist(0, 200)); // cut inside the headers
@@ -193,5 +207,15 @@ void main() {
     expect(info.extras['MUSICBRAINZ_ALBUMID'], '8e80e7e8-927e-4c5c-988f-abba78520932');
     expect(info.extras['MUSICBRAINZ_TRACKID'], 'rec-id');
     expect(info.extras['ISRC'], 'USAT21001234');
+  });
+
+  test('WAV: a year and track written are read back (the save is not refused)', () {
+    final path = put('t.wav', File('test/fixtures/tiny.wav').readAsBytesSync());
+    final r = writeTagsAtomic(path, const TagSet(title: 'T', artist: 'A', year: 2001, trackNumber: 3, album: 'X'));
+    expect(r.ok, isTrue, reason: r.error);
+    final t = readTrackInfo(path).tags;
+    expect(t.year, 2001);
+    expect(t.trackNumber, 3);
+    expect(t.album, 'X');
   });
 }
