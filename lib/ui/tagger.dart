@@ -11,9 +11,12 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 
+import '../core/acoustid.dart';
 import '../core/batch.dart';
+import '../core/chromaprint.dart';
 import '../core/context.dart';
 import '../core/discogs.dart';
 import '../core/discography.dart';
@@ -40,6 +43,17 @@ Future<TrackInfo> _readTrack(String path) =>
     Isolate.run(() => readTrackInfo(path));
 Future<WriteResult> _writeTrack(String path, TagSet tags, CoverImage? cover) =>
     Isolate.run(() => writeTagsAtomic(path, tags, cover: cover));
+const _decode = MethodChannel('mp3sorter/decode');
+
+/// Resample, fingerprint and compress, off the UI thread.
+Future<String> _fingerprintPcm(Uint8List pcm, int rate) => Isolate.run(() {
+  final samples = pcm.buffer.asInt16List(
+    pcm.offsetInBytes,
+    pcm.lengthInBytes ~/ 2,
+  );
+  return compressFingerprint(fingerprint(resampleTo11025(samples, rate)));
+});
+
 Future<FolderContext> _loadContext(FolderJob job) =>
     Isolate.run(() => loadFolderContext(job));
 Future<List<TrackInfo>> _readTracks(List<String> paths) => Isolate.run(
@@ -97,6 +111,13 @@ class CardData {
   /// Fields the person typed or picked a chip for: suggestions leave these
   /// alone from then on.
   final Set<Field> touched = {};
+
+  /// What the fingerprint said, once asked (AcoustID, opt-in).
+  List<Evidence> acoustic = const [];
+
+  /// null: not tried; otherwise how the fingerprint lookup went.
+  LookupStatus? fingerprintStatus;
+  bool fingerprinting = false;
 
   bool get loaded => info != null;
 
@@ -373,6 +394,7 @@ class Tagger extends ChangeNotifier {
     if (c.lookup == null && !c.lookingUp) {
       await _lookup(c);
     }
+    if (primary) unawaited(_maybeFingerprint(c));
   }
 
   bool _isCurrent(String path) => currentPath == path;
@@ -404,7 +426,7 @@ class Tagger extends ChangeNotifier {
     final album = albumOf(c.path)?.match;
     final b = ctx.beliefsFor(
       c.path,
-      extra: album?.evidenceFor(c.path) ?? const [],
+      extra: [...?album?.evidenceFor(c.path), ...c.acoustic],
     );
     c.beliefs = b;
     final tags = info.tags.normalised();
@@ -504,20 +526,22 @@ class Tagger extends ChangeNotifier {
         settings.discogsToken.isNotEmpty &&
         artistName != null &&
         albumName != null) {
-      if (_discogs?.token != settings.discogsToken)
+      if (_discogs?.token != settings.discogsToken) {
         _discogs = DiscogsLookup(
           fetch: _fetch,
           cache: _disco.cache,
           token: settings.discogsToken,
         );
+      }
       final d = await _discogs!.matchFolder(
         files: files,
         artistName: artistName,
         albumName: albumName,
         year: yearB?.value as int?,
       );
-      if (d != null && (found == null || d.confidence > found.confidence))
+      if (d != null && (found == null || d.confidence > found.confidence)) {
         found = d;
+      }
     }
     state.running = false;
     state.match = (found != null && found.confidence >= 0.35) ? found : null;
@@ -563,6 +587,73 @@ class Tagger extends ChangeNotifier {
       if (c.lookup == null && !c.lookingUp) _lookup(c),
       if (ctx != null) retryAlbum(),
     ]);
+  }
+
+  AcoustIdClient? _acoustId;
+
+  bool get canFingerprint =>
+      settings.onlineLookups &&
+      settings.acoustIdEnabled &&
+      settings.acoustIdKey.isNotEmpty;
+
+  /// Fingerprints the card when its title or artist is still unsure.
+  Future<void> _maybeFingerprint(CardData c) async {
+    if (!canFingerprint || c.fingerprintStatus != null || c.fingerprinting) {
+      return;
+    }
+    final b = c.beliefs;
+    final sure =
+        b != null &&
+        (b.best(Field.title)?.probability ?? 0) >= 0.85 &&
+        (b.best(Field.artist)?.probability ?? 0) >= 0.85;
+    if (sure) return;
+    await fingerprintCard(c);
+  }
+
+  /// Decodes the first two minutes on the phone, fingerprints them here, and
+  /// asks AcoustID. Public so the card's button can ask for it directly.
+  Future<void> fingerprintCard([CardData? card]) async {
+    final c = card ?? current;
+    if (c == null || !canFingerprint || c.fingerprinting) return;
+    c.fingerprinting = true;
+    if (_isCurrent(c.path)) notifyListeners();
+    try {
+      final r = await _decode.invokeMapMethod<String, Object?>('pcm', {
+        'path': c.path,
+        'seconds': 120,
+      });
+      final pcm = r?['pcm'] as Uint8List?;
+      final rate = r?['rate'] as int?;
+      if (pcm == null || rate == null || pcm.length < rate * 2 * 10) {
+        c.fingerprintStatus = LookupStatus.noMatch;
+      } else {
+        final fp = await _fingerprintPcm(pcm, rate);
+        if (_acoustId?.key != settings.acoustIdKey) {
+          _acoustId = AcoustIdClient(
+            fetch: _fetch,
+            cache: _cache,
+            key: settings.acoustIdKey,
+          );
+        }
+        final secs = c.info?.durationSeconds ?? pcm.length ~/ (rate * 2);
+        final matches = await _acoustId!.lookup(fp, secs);
+        c.acoustic = acoustIdEvidence(matches);
+        c.fingerprintStatus = c.acoustic.isNotEmpty
+            ? LookupStatus.ok
+            : (_acoustId!.lastStatus ?? LookupStatus.noMatch);
+        unawaited(_cache.save());
+      }
+    } catch (_) {
+      // No decoder for this file on this phone (or not on Android).
+      c.fingerprintStatus = LookupStatus.noMatch;
+    }
+    c.fingerprinting = false;
+    final ctx = _contexts[dirOf(c.path)];
+    if (ctx != null && c.acoustic.isNotEmpty) {
+      _applyBeliefs(c, ctx);
+      cardEpoch++;
+    }
+    if (_isCurrent(c.path)) notifyListeners();
   }
 
   /// Uses another value for one field (from the "why" sheet).

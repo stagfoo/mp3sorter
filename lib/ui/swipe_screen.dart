@@ -642,11 +642,48 @@ class _SwipeScreenState extends State<SwipeScreen> {
       body = const Text('No matching album in the artist\'s MusicBrainz discography.',
           style: TextStyle(color: Palette.textDim, fontSize: 12));
     }
+    final fp = _fingerprintLine(c);
+    if (fp != null) {
+      body = body == null ? fp : Column(children: [body, const SizedBox(height: 6), fp]);
+    }
     if (body == null) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Glass(padding: const EdgeInsets.fromLTRB(12, 8, 8, 8), radius: 16, child: body),
     );
+  }
+
+  /// The fingerprint's state, when fingerprinting is switched on.
+  Widget? _fingerprintLine(CardData c) {
+    if (!t.canFingerprint) return null;
+    final (String text, Widget? action) = switch (c) {
+      CardData(fingerprinting: true) => ('Listening: fingerprinting the first two minutes…', null),
+      CardData(fingerprintStatus: LookupStatus.ok) => (
+          'Fingerprint: ${c.acoustic.where((e) => e.field == Field.title).map((e) => e.value).firstOrNull ?? 'matched'}'
+              ' · ${c.acoustic.firstOrNull?.note ?? ''}',
+          null
+        ),
+      CardData(fingerprintStatus: null) => (
+          'Fingerprint not needed: title and artist are sure.',
+          TextButton(onPressed: () => t.fingerprintCard(c), child: const Text('Fingerprint'))
+        ),
+      CardData(fingerprintStatus: LookupStatus.offline) => (
+          'Couldn\'t reach AcoustID.',
+          TextButton(
+              onPressed: () {
+                c.fingerprintStatus = null;
+                t.fingerprintCard(c);
+              },
+              child: const Text('Try again'))
+        ),
+      _ => ('AcoustID doesn\'t know this recording.', null),
+    };
+    return Row(children: [
+      const Icon(Icons.graphic_eq, size: 18, color: Palette.textDim),
+      const SizedBox(width: 8),
+      Expanded(child: Text(text, style: const TextStyle(color: Palette.textDim, fontSize: 12))),
+      ?action,
+    ]);
   }
 
   String _chipText(Candidate c) {
