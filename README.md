@@ -1,4 +1,4 @@
-# mp3sorter
+# MP3 Sorter
 
 Swipe through a folder of music, one card per track, and fix the tags as
 you go.
@@ -7,7 +7,7 @@ you go.
 | --- | --- | --- |
 | Swipe **right** | → / Enter | Save the tags on the card |
 | Swipe **left** | ← | Skip — the file is not touched |
-| Swipe **up** | ↑ | Save, then give the rest of the folder this card's album, album artist, year, genre and cover |
+| Swipe **up** | ↑ | Save, then give the rest of **this album** (not the whole folder) its album, album artist, year, genre and cover — empty fields only, reviewed first when it's more than 12 tracks |
 | | ↓ / Backspace | Bring back the last skipped track |
 | | Space | Play / pause |
 | | 1–9 | Pick a suggestion |
@@ -16,8 +16,59 @@ you go.
 
 Each card plays the track (at medium volume, with a scrubber) so you can
 hear what you are tagging. Under it are **suggestions** — what the file is
-tagged as now, what its filename and folders say, and matches from
-MusicBrainz — and the **fields**, editable inline.
+tagged as now, the **best guess** from everything the app can see, and
+matches from MusicBrainz — and the **fields**, editable inline.
+
+## Obvious tags from where the file is
+
+A file in `Shinedown/2018 - Attention Attention/` with no artist tag is by
+Shinedown, on *Attention Attention*, from 2018. The app reads that the way
+you would, and fills **empty** fields from it — never one the file already
+has, never one you've edited. Each filled field shows how sure it is
+(`guess 71%`), and the field's counter opens **where it came from**: every
+value any source offered, with its confidence and reasons, to pick from.
+The fill threshold is a slider in Settings (default 60%).
+
+What it looks at, offline first:
+
+- **Folder names and roles.** Album folder in an artist folder, artist
+  folder with album subfolders, disc folders (`CD 2`), year-led folders
+  (`2018 - X`, `2012_babel`), genre shelves (`lofi/`), storage plumbing it
+  should ignore (`Music`, `0_unsorted`, volume ids).
+- **The other tracks.** What the rest of the album agrees on (a lone stray
+  tag can't outvote the folder name), "every track is by X" → album artist,
+  the artist folder's consensus spelling.
+- **Clusters.** Loose files in one folder are split into albums by shared
+  MusicBrainz album id, identical embedded cover, or album tag.
+- **Filename patterns** across the folder (`01 Title`, `Artist - Title`,
+  `Album - Title`), YouTube ids and sync-conflict copies stripped.
+- **Sidecars:** `.cue` sheets, `.m3u`/`.m3u8` playlists (checked against
+  the file's length), YouTube description text in Opus/Vorbis tags.
+- **Embedded ids:** MusicBrainz album/track ids, ISRC.
+- **Fuzzy names:** `Mumford and Sons` = `Mumford & Sons`, `The X` = `X`,
+  accents, `(Remastered)` and `feat.` noise.
+
+Then, only if switched on:
+
+- **MusicBrainz discography matching.** For an album folder: find the
+  artist, browse their release groups, rank by title, and fit the folder's
+  files to each candidate tracklist by title, length and track number
+  (an optimal one-to-one assignment, Hungarian algorithm). The card shows
+  the match — *Attention Attention (2018) · 12 of 14 tracks · 87%* — with
+  a review of what it would change.
+- **Discogs**, the same way, with your own personal token, for albums
+  MusicBrainz doesn't match well.
+- **AcoustID** fingerprinting, with your own key: the phone decodes the
+  first two minutes, the app computes the Chromaprint fingerprint itself
+  (a Dart port, checked against libchromaprint), and sends only that and
+  the duration. Used when a card's title or artist is still unsure.
+
+Every source is scored for how reliable it is, and agreeing sources
+combine (naive Bayes over an open set of values), so a value two
+independent sources agree on beats one a single source is loud about.
+Cover OCR is not included: it would mean on-device text recognition models
+(tens of megabytes, or Google Play Services) for a weak signal; identical
+embedded covers are used for clustering instead.
 
 Version 1.0.13 and earlier were a different app (bulk renaming, duplicate
 finding, bitrate reports). This replaces it.
@@ -48,8 +99,10 @@ tags. Everything here is built against that:
   byte for byte — verified on a phone, the file after undo is identical to
   the file before the save.
 
-Formats: MP3 (frame-level editor), FLAC, M4A, WAV (tag library). Ogg and
-Opus are read and played but not written; their cards say so.
+Formats: MP3 (frame-level editor), **Opus and Ogg Vorbis** (comment-packet
+editor: every other comment, its key spelling and the cover are kept, and
+undo restores the original header pages byte for byte), FLAC, M4A, WAV
+(tag library).
 
 ## Online, and offline
 
@@ -60,17 +113,25 @@ how close the recording's length is to the file's, and labelled by release
 type: Official Release, Single, Live, Remix, Acoustic, Compilation,
 Soundtrack.
 
-Requests are paced at just over one a second, as MusicBrainz asks, with a
-User-Agent naming the app. Every successful response is cached on disk,
+**Online lookups are off until you switch them on** (the cloud button on
+the card, or Settings). Requests are paced at just over one a second, as
+MusicBrainz asks, with a User-Agent naming the app. Every successful response is cached on disk,
 so a folder looked up once can be worked through again with no signal.
 Offline, the card says so, offers a retry, and the filename and folder
 suggestions still work.
 
-**Last.fm genres** are optional: add a free API key on the home screen.
+**Last.fm genres**, **Discogs** and **AcoustID** are optional, each with
+your own free key, in Settings.
 
-**AcoustID** (identifying a track by audio fingerprint) is not included:
-it needs Chromaprint's native fingerprinting, which would put a native
-build back into an app that currently has none.
+## The album batch
+
+Swiping up used to give the card's album to every waiting track in the
+folder, so on the loose files of a whole collection it said **+102**. It
+now reaches only the rest of the card's own album (its folder, or its
+cluster among loose files), counts tracks by name (*ALBUM +6 tracks*),
+fills empty fields only, keeps a track's different album unless you
+switch on *Replace different values* in the review, asks first above 12
+tracks, and undoes as one step.
 
 ## Progress
 
@@ -86,6 +147,16 @@ lib/core/   pure Dart, no Flutter — all of it tested
   id3.dart         frame-preserving ID3v2 editor
   tag_io.dart      atomic read/write/undo on real files
   guess.dart       tags from filenames and folder names
+  ogg.dart         Ogg pages, OpusTags/Vorbis comments, byte-exact undo
+  evidence.dart    sources, reliabilities, Bayesian combination
+  context.dart     folder roles, clusters, sibling consensus, patterns
+  fuzzy.dart       name normalisation, Jaro-Winkler, token-set matching
+  assign.dart      files ↔ tracklist (Hungarian assignment)
+  discography.dart MusicBrainz artist → release groups → tracklists
+  discogs.dart     the same from Discogs (token)
+  chromaprint.dart Chromaprint fingerprint port; acoustid.dart lookup
+  sidecars.dart    .cue, .m3u, YouTube descriptions
+  batch.dart       album batch plan (fill empties, conflicts)
   musicbrainz.dart recording search → candidates
   lastfm.dart      genre suggestions
   net.dart         pacing, caching, one GET
@@ -93,7 +164,8 @@ lib/core/   pure Dart, no Flutter — all of it tested
   store.dart       session progress, undo journal, settings
 lib/ui/     the app
   tagger.dart      state: queue, player, lookups, writes, undo
-  swipe_screen.dart, home_screen.dart, theme.dart
+  swipe_screen.dart, home_screen.dart, settings_screen.dart,
+  review_sheet.dart, shelf.dart (mascot, links, manifesto), theme.dart
 ```
 
 ## Android storage
@@ -129,6 +201,12 @@ keytool -list -v -keystore android/app/debug.keystore -storepass android -alias 
 
 `keytool -printcert -jarfile` only understands legacy v1 JAR signing and
 will wrongly call a modern APK unsigned.
+
+### Google Play
+
+`scripts/play-bundle.sh` builds the AAB signed with the Play upload key
+(`~/.android-upload-keys/mp3sorter/`, pointed at by the gitignored
+`android/key.properties`). APKs stay on the debug key.
 
 ## Releasing
 
