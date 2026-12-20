@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en" data-mood="night">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MP3 Sorter feedback</title>
+<meta name="description" content="Ideas, bugs, anything: tell Stagfoo what you think of MP3 Sorter.">
+<meta name="theme-color" content="#0D0D11">
+<link rel="icon" href="icon.png" type="image/png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@400..800&display=swap">
+<link rel="stylesheet" href="stagfoo.css">
+<link rel="stylesheet" href="site.css">
+</head>
+<body class="sf-page">
+<header class="top">
+  <a class="brand" href="./"><img src="icon.png" alt="" width="36" height="36" style="border-radius:10px">MP3 Sorter</a>
+</header>
+
+<main class="doc">
+  <h1>Send feedback</h1>
+  <p>Ideas, bugs, anything. This page has no tracking, and nothing you type is
+  stored here: sending opens your email app with your note filled in, so you
+  see exactly what goes before it goes.</p>
+
+  <!-- No server behind this form: it composes an email (no account, no
+       tracking). The app links here, so a real form can replace this
+       page later without an app update. -->
+  <form class="feedback" id="feedback">
+    <label for="kind">What is it about?</label>
+    <select id="kind" name="kind">
+      <option>An idea</option>
+      <option>Something broken</option>
+      <option>A question</option>
+      <option>Something else</option>
+    </select>
+
+    <label for="message">Your note</label>
+    <textarea id="message" name="message" rows="7" required placeholder="Tell me what you think…"></textarea>
+
+    <label for="device">Phone and app version <span class="optional">(optional, helps with bugs)</span></label>
+    <input id="device" name="device" type="text" placeholder="e.g. Pixel 8, MP3 Sorter 1.0.15">
+
+    <button type="submit">Send feedback</button>
+  </form>
+  <p class="meta">Or write straight to <a href="mailto:yo@stagfoo.com?subject=MP3%20Sorter%20feedback">yo@stagfoo.com</a>.</p>
+</main>
+
+<footer>
+  <a href="./">MP3 Sorter</a>
+  <a href="privacy">Privacy</a>
+  <span>Made by <a href="https://stagfoo.com/">Stagfoo</a></span>
+</footer>
+<script>
+document.getElementById("feedback").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const body = f.message.value + (f.device.value ? "\n\n---\n" + f.device.value : "");
+  location.href = "mailto:yo@stagfoo.com?subject=" + encodeURIComponent("MP3 Sorter: " + f.kind.value)
+    + "&body=" + encodeURIComponent(body);
+});
+</script>
+</body>
+</html>
