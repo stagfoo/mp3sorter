@@ -1,8 +1,9 @@
 import 'dart:math' as math;
 
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:stagfoo_design/stagfoo_design.dart'
+    show SfSwipe, SfSwipeCard, SfSwipeController;
 
 import '../core/library.dart';
 import '../core/net.dart' show LookupStatus;
@@ -10,7 +11,15 @@ import '../core/tags.dart';
 import 'tagger.dart';
 import 'theme.dart';
 
-enum SwipeAction { save, skip, batch }
+enum SwipeAction {
+  save(SfSwipe.right),
+  skip(SfSwipe.left),
+  batch(SfSwipe.up);
+
+  const SwipeAction(this.direction);
+  final SfSwipe direction;
+  static SwipeAction of(SfSwipe d) => values.firstWhere((a) => a.direction == d);
+}
 
 class SwipeScreen extends StatefulWidget {
   const SwipeScreen({super.key, required this.tagger});
@@ -20,13 +29,10 @@ class SwipeScreen extends StatefulWidget {
   State<SwipeScreen> createState() => _SwipeScreenState();
 }
 
-class _SwipeScreenState extends State<SwipeScreen>
-    with SingleTickerProviderStateMixin {
+class _SwipeScreenState extends State<SwipeScreen> {
   Tagger get t => widget.tagger;
 
-  Offset _drag = Offset.zero;
-  late final AnimationController _fly;
-  Animation<Offset>? _flyAnim;
+  final SfSwipeController _swipe = SfSwipeController();
   bool _editorOpen = false;
   String? _shownMessage;
   final FocusNode _keys = FocusNode(debugLabel: 'swipe-keys');
@@ -34,12 +40,6 @@ class _SwipeScreenState extends State<SwipeScreen>
   @override
   void initState() {
     super.initState();
-    _fly = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 220))
-      ..addListener(() {
-        final a = _flyAnim;
-        if (a != null) setState(() => _drag = a.value);
-      });
     t.addListener(_onTagger);
     t.start();
   }
@@ -47,7 +47,6 @@ class _SwipeScreenState extends State<SwipeScreen>
   @override
   void dispose() {
     t.removeListener(_onTagger);
-    _fly.dispose();
     _keys.dispose();
     super.dispose();
   }
@@ -70,51 +69,19 @@ class _SwipeScreenState extends State<SwipeScreen>
 
   // ---- swiping -----------------------------------------------------------
 
-  SwipeAction? _intent(Offset d) {
-    if (d.dy < -90 && d.dy.abs() > d.dx.abs()) return SwipeAction.batch;
-    if (d.dx > 90) return SwipeAction.save;
-    if (d.dx < -90) return SwipeAction.skip;
-    return null;
-  }
+  // The card's drag, fling, fly-out and spring-back are SfSwipeCard's
+  // (stagfoo_design); buttons and keys go through the same controller so
+  // they animate the same way.
+  void _perform(SwipeAction a) => _swipe.swipe(a.direction);
 
-  Future<void> _perform(SwipeAction a) async {
-    if (t.busy || t.finished) return;
-    final size = MediaQuery.of(context).size;
-    final target = switch (a) {
-      SwipeAction.save => Offset(size.width * 1.2, _drag.dy),
-      SwipeAction.skip => Offset(-size.width * 1.2, _drag.dy),
-      SwipeAction.batch => Offset(_drag.dx, -size.height),
-    };
-    _flyAnim = Tween(begin: _drag, end: target)
-        .animate(CurvedAnimation(parent: _fly, curve: Curves.easeIn));
-    await _fly.forward(from: 0);
-    switch (a) {
+  Future<void> _onSwipe(SfSwipe d) async {
+    switch (SwipeAction.of(d)) {
       case SwipeAction.save:
         await t.accept();
       case SwipeAction.skip:
         await t.skip();
       case SwipeAction.batch:
         await t.batch();
-    }
-    if (mounted) setState(() => _drag = Offset.zero);
-  }
-
-  Future<void> _settle() async {
-    _flyAnim = Tween(begin: _drag, end: Offset.zero)
-        .animate(CurvedAnimation(parent: _fly, curve: Curves.easeOutBack));
-    await _fly.forward(from: 0);
-  }
-
-  void _onPanEnd(DragEndDetails d) {
-    final v = d.velocity.pixelsPerSecond;
-    var intent = _intent(_drag);
-    if (intent == null && v.distance > 900) {
-      intent = _intent(v / 6);
-    }
-    if (intent == null) {
-      _settle();
-    } else {
-      _perform(intent);
     }
   }
 
@@ -270,7 +237,6 @@ class _SwipeScreenState extends State<SwipeScreen>
 
   Widget _working() {
     final c = t.current!;
-    final intent = _intent(_drag);
     final total = t.queue.length;
     final position = total - t.pendingCount + 1;
     return LayoutBuilder(builder: (context, box) {
@@ -280,7 +246,7 @@ class _SwipeScreenState extends State<SwipeScreen>
         children: [
           SizedBox(
             height: cardWidth * 1.42,
-            child: _carousel(c, cardWidth, intent),
+            child: _carousel(c, cardWidth),
           ),
           Padding(
             padding: const EdgeInsets.only(top: 8),
@@ -321,16 +287,9 @@ class _SwipeScreenState extends State<SwipeScreen>
     });
   }
 
-  Widget _carousel(CardData c, double width, SwipeAction? intent) {
+  Widget _carousel(CardData c, double width) {
     final prev = t.previousPath;
     final next = t.nextPath;
-    final angle = _drag.dx / 900;
-    final glow = switch (intent) {
-      SwipeAction.save => Palette.save,
-      SwipeAction.skip => Palette.skip,
-      SwipeAction.batch => Palette.batch,
-      null => null,
-    };
     return Stack(
       alignment: Alignment.center,
       clipBehavior: Clip.none,
@@ -360,41 +319,42 @@ class _SwipeScreenState extends State<SwipeScreen>
               ),
             ),
           ),
-        Transform.translate(
-          offset: _drag,
-          child: Transform.rotate(
-            angle: angle,
-            child: RawGestureDetector(
-              gestures: {
-                _EagerPan: GestureRecognizerFactoryWithHandlers<_EagerPan>(
-                  _EagerPan.new,
-                  (r) => r
-                    ..onUpdate = (d) {
-                      if (!t.busy) setState(() => _drag += d.delta);
-                    }
-                    ..onEnd = (d) {
-                      if (!t.busy) _onPanEnd(d);
-                    },
-                ),
-              },
-              child: SizedBox(
-                width: width,
-                child: Stack(
-                  children: [
-                    _TrackCard(card: c, glow: glow, live: true),
-                    if (intent != null)
-                      Positioned.fill(
-                          child: _IntentStamp(
-                              intent: intent, batchCount: t.batchIndexes.length)),
-                    if (t.busy)
-                      const Positioned.fill(
-                        child: Center(child: CircularProgressIndicator()),
-                      ),
-                  ],
-                ),
+        SfSwipeCard(
+          controller: _swipe,
+          directions: {for (final a in SwipeAction.values) a.direction},
+          labels: const {
+            SfSwipe.right: 'Save tags',
+            SfSwipe.left: 'Skip',
+            SfSwipe.up: 'Save, and give the rest of the folder this album',
+          },
+          enabled: !t.busy && !t.finished,
+          keyboard: false, // the screen's own key handler calls _perform
+          onSwipe: _onSwipe,
+          builder: (context, s) {
+            final intent = s.intent == null ? null : SwipeAction.of(s.intent!);
+            final glow = switch (intent) {
+              SwipeAction.save => Palette.save,
+              SwipeAction.skip => Palette.skip,
+              SwipeAction.batch => Palette.batch,
+              null => null,
+            };
+            return SizedBox(
+              width: width,
+              child: Stack(
+                children: [
+                  _TrackCard(card: c, glow: glow, live: true),
+                  if (intent != null)
+                    Positioned.fill(
+                        child: _IntentStamp(
+                            intent: intent, batchCount: t.batchIndexes.length)),
+                  if (t.busy)
+                    const Positioned.fill(
+                      child: Center(child: CircularProgressIndicator()),
+                    ),
+                ],
               ),
-            ),
-          ),
+            );
+          },
         ),
       ],
     );
@@ -597,18 +557,6 @@ class _SwipeScreenState extends State<SwipeScreen>
 
 /// A pan that claims the gesture the moment a finger lands on the card.
 ///
-/// The screen scrolls vertically, and a plain pan loses every upward drag to
-/// the scroll view — the swipe-up batch could never fire on a phone. Taking
-/// the gesture eagerly means a drag that starts on the card is always the
-/// card's; scrolling still works from anywhere else.
-class _EagerPan extends PanGestureRecognizer {
-  @override
-  void addAllowedPointer(PointerDownEvent event) {
-    super.addAllowedPointer(event);
-    resolve(GestureDisposition.accepted);
-  }
-}
-
 /// The card itself: cover, then the tags as they will be written.
 class _TrackCard extends StatelessWidget {
   const _TrackCard({required this.card, this.glow, this.live = false});

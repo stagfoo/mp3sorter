@@ -37,6 +37,11 @@ dependencies:
   audio_metadata_reader: 1.8.1
   just_audio: ^0.10.6
   path: ^1.9.1
+  # The shared look, the mascot and the behaviour widgets (SfSwipeCard).
+  stagfoo_design:
+    git:
+      url: git@github.com:stagfoo/stagfoo-design.git
+      ref: tk/mp3sorter-shelf
   # Pinned to the version the previous release shipped with and built cleanly
   # on this toolchain, rather than ^-ranged into an untested major.
   file_picker: 13.1.0
