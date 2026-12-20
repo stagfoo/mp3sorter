@@ -30,6 +30,20 @@ void main() {
     expect(b.best(Field.title)!.value, 'Devil');
   });
 
+  test('the only album in an artist folder still fills the artist, when it is album-shaped', () {
+    final dir = '$root/Shinedown/2018 - Attention Attention';
+    final ctx = buildFolderContext(FolderInput(
+      root: root,
+      dir: dir,
+      tracks: [t('$dir/01 Devil.mp3'), t('$dir/02 Black Soul.mp3'), t('$dir/03 Monsters.mp3')],
+      audioDirs: {dir},
+    ));
+    final b = ctx.beliefsFor('$dir/01 Devil.mp3');
+    expect(b.best(Field.artist)!.value, 'Shinedown');
+    expect(b.best(Field.artist)!.probability, greaterThanOrEqualTo(0.6), reason: 'the default fill threshold');
+    expect(b.best(Field.year)!.value, 2018);
+  });
+
   test('a flat artist folder with a typo: wolfmothrr is Wolfmother, albums from tags', () {
     final dir = '$root/wolfmothrr';
     TrackInfo w(String name, String album) => t('$dir/$name [abcDEF12345].opus',

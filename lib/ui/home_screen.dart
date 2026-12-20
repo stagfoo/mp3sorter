@@ -88,26 +88,49 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _open(String path) async {
     if (!Directory(path).existsSync()) {
-      _say('That folder is not there right now — if it is on an SD card, '
-          'check the card is mounted.');
+      await _problem(
+        mood: 'error',
+        title: 'That folder isn\'t there',
+        message: 'If it\'s on an SD card, check the card is mounted, then '
+            'try again.\n$path',
+      );
       return;
     }
     if (!await _ensureStorageAccess()) return;
     final settings = _settings!;
     setState(() => _opening = true);
     try {
-      final tagger = await Tagger.open(
-        appDir: _appDir!,
-        settings: settings,
-        journal: _journal!,
-        root: path,
-      );
+      final Tagger tagger;
+      try {
+        tagger = await Tagger.open(
+          appDir: _appDir!,
+          settings: settings,
+          journal: _journal!,
+          root: path,
+        );
+      } catch (e) {
+        // Shown in full: on a phone, this text is the only diagnosis.
+        await _problem(
+          mood: 'error',
+          title: 'Couldn\'t read that folder',
+          message: '$e',
+        );
+        return;
+      }
       settings.touchFolder(path);
       await settings.save();
       if (!mounted) return;
       if (tagger.queue.isEmpty) {
         tagger.dispose();
-        _say('No audio files in that folder.');
+        await _problem(
+          mood: 'empty',
+          title: 'No music in there',
+          message: settings.includeSubfolders
+              ? 'No MP3, Opus, Ogg, FLAC, M4A or WAV files in that folder or '
+                  'its subfolders.'
+              : 'No audio files directly in that folder. Switch on Include '
+                  'subfolders in Settings to look inside its folders too.',
+        );
         return;
       }
       await Navigator.of(context).push(MaterialPageRoute<void>(
@@ -119,8 +142,33 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _say(String text) {
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  /// A problem, with the critter: what happened and what to do about it.
+  Future<void> _problem({
+    required String mood,
+    required String title,
+    required String message,
+  }) {
+    return showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Palette.bgTop,
+      builder: (context) => SafeArea(
+        child: CritterState(
+          mood: mood,
+          title: title,
+          message: message,
+          size: 90,
+          actions: [
+            FilledButton(
+              onPressed: () {
+                Navigator.of(context).pop();
+                _pick();
+              },
+              child: const Text('Choose a folder'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _openSettings() async {

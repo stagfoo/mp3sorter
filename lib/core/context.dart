@@ -282,7 +282,13 @@ FolderContext buildFolderContext(FolderInput input) {
     fArtist = sameName(artistFolder.name, consensusArtist) ? consensusArtist : artistFolder.name;
     albumStrength = 1;
     final sure = audioChildren(artistPath) >= 2 || sameName(artistFolder.name, consensusArtist);
-    artistStrength = inside(artistPath) ? (sure ? 0.95 : 0.75) : (sure ? 0.85 : 0.6);
+    // "Shinedown/2018 - Attention Attention": a year-led or numbered album
+    // folder is clearly an album, so the folder holding it is clearly its
+    // artist, even when it is the only album there.
+    final shaped = year != null || albumLike || disc != null;
+    artistStrength = inside(artistPath)
+        ? (sure ? 0.95 : (shaped ? 0.9 : 0.75))
+        : (sure ? 0.85 : (shaped ? 0.8 : 0.6));
     artistNote = "folder '${splitPath(artistPath).$2}'";
     note = "${discNote}Album folder '$albumDirName' in artist folder '${splitPath(artistPath).$2}'";
   } else if (name != null && (albumLike || year != null || disc != null)) {
