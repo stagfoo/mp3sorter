@@ -7,6 +7,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
@@ -15,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../core/acoustid.dart';
+import '../core/artist_art.dart';
 import '../core/assign.dart';
 import '../core/batch.dart';
 import '../core/chromaprint.dart';
@@ -176,6 +178,9 @@ class LibraryArtist {
   /// The commonest spelling among its tracks.
   String name;
   final List<String> paths = [];
+
+  /// Added by hand on the library, not found in the folder's tags.
+  bool added = false;
 }
 
 class Tagger extends ChangeNotifier {
@@ -203,6 +208,9 @@ class Tagger extends ChangeNotifier {
       ),
       pacer: mbPacer,
     );
+    // The same cache, never fetching: for drawing trees from what's kept
+    // without flipping [_disco] to cache-only under a running prep.
+    _discoCached = Discography(fetch: _fetch, cache: _disco.cache, pacer: mbPacer)..cacheOnly = true;
     audioDirs = {for (final p in queue) dirOf(p)};
     _lastFm = JsonClient(
       fetch: _fetch,
@@ -225,6 +233,7 @@ class Tagger extends ChangeNotifier {
   final Fetcher _fetch;
   late final MusicBrainzLookup _mb;
   late final Discography _disco;
+  late final Discography _discoCached;
   DiscogsLookup? _discogs;
   late final Set<String> audioDirs;
   final Map<String, FolderContext> _contexts = {};
@@ -262,6 +271,14 @@ class Tagger extends ChangeNotifier {
     await _cleanTemps(root);
     final session = await Session.load(appDir, root);
     final queue = await scanFolder(root, recursive: settings.includeSubfolders);
+    // Folders outside this one that were assigned to an album before.
+    final have = queue.toSet();
+    for (final d in settings.extraFolders[root] ?? const <String>[]) {
+      if (!Directory(d).existsSync()) continue;
+      for (final p in await scanFolder(d, recursive: false)) {
+        if (have.add(p)) queue.add(p);
+      }
+    }
     final t = Tagger(
       appDir: appDir,
       settings: settings,
@@ -405,7 +422,10 @@ class Tagger extends ChangeNotifier {
     } finally {
       _prepping = false;
       prepProgress = null;
-      if (!_disposed) notifyListeners();
+      if (!_disposed) {
+        notifyListeners();
+        unawaited(refreshCompletion());
+      }
     }
   }
 
@@ -488,7 +508,7 @@ class Tagger extends ChangeNotifier {
           if (dirOf(p) == dir) p,
       ];
       return _loadContext(
-        FolderJob(root: root, dir: dir, paths: paths, audioDirs: audioDirs),
+        FolderJob(root: _inRoot(dir) ? root : dirOf(dir), dir: dir, paths: paths, audioDirs: audioDirs),
       );
     });
     final ctx = await job;
@@ -734,39 +754,33 @@ class Tagger extends ChangeNotifier {
   /// [artistName]'s discography as a tree, with every album matched so far
   /// hung on its node. From the cache when lookups are off (null if it was
   /// never fetched); fetched and cached when they are on.
-  Future<DiscographyTree?> treeFor(String artistName) async {
-    _disco.cacheOnly = !settings.onlineLookups;
-    try {
-      final artist = await _disco.artist(artistName);
-      if (artist == null) return null;
-      final tree = DiscographyTree(artist, await _disco.groups(artist.id));
-      for (final a in _albums.values) {
-        final m = a.match;
-        if (m == null) continue;
-        if (m.artist != null && m.artist!.id != artist.id) continue;
-        final dir = dirOf(a.paths.first);
-        tree.place(dir == root ? splitPath(root).$2 : dir.substring(root.length + 1), m);
-      }
-      for (final MapEntry(key: path, value: p) in _placed.entries) {
-        if (p.artist.id != artist.id) continue;
-        tree.nodeFor(p.group.id)?.folders[path.substring(root.length + 1)] = 0.8 * p.score.score;
-      }
-      _disco.cacheOnly = true;
-      tree.markAlbumSingles(await _albumTracks(tree));
-      unawaited(_disco.cache.save());
-      return tree;
-    } finally {
-      _disco.cacheOnly = false;
+  Future<DiscographyTree?> treeFor(String artistName, {bool cacheOnly = false}) async {
+    final d = cacheOnly || !settings.onlineLookups ? _discoCached : _disco;
+    final artist = await d.artist(artistName);
+    if (artist == null) return null;
+    final tree = DiscographyTree(artist, await d.groups(artist.id));
+    for (final a in _albums.values) {
+      final m = a.match;
+      if (m == null) continue;
+      if (m.artist != null && m.artist!.id != artist.id) continue;
+      tree.place(_rel(dirOf(a.paths.first)), m);
     }
+    for (final MapEntry(key: path, value: p) in _placed.entries) {
+      if (p.artist.id != artist.id) continue;
+      tree.nodeFor(p.group.id)?.folders[_rel(path)] = 0.8 * p.score.score;
+    }
+    tree.markAlbumSingles(await _albumTracks(tree, _discoCached));
+    if (d == _disco) unawaited(_disco.cache.save());
+    return tree;
   }
 
   /// Track titles of the tree's studio albums and EPs, from whatever the
   /// lookup can reach (only the cache while [Discography.cacheOnly]).
-  Future<Map<String, List<String>>> _albumTracks(DiscographyTree tree) async {
+  Future<Map<String, List<String>>> _albumTracks(DiscographyTree tree, Discography d) async {
     final out = <String, List<String>>{};
     for (final n in tree.nodes) {
       if (n.branch != Branch.studio && n.branch != Branch.ep) continue;
-      final r = (await _disco.releases(n.group.id)).where((r) => r.tracks.isNotEmpty).firstOrNull;
+      final r = (await d.releases(n.group.id)).where((r) => r.tracks.isNotEmpty).firstOrNull;
       if (r != null) out[n.group.id] = [for (final t in r.tracks) t.title];
     }
     return out;
@@ -777,7 +791,7 @@ class Tagger extends ChangeNotifier {
   Future<bool> fillAlbumSingles(DiscographyTree tree) async {
     if (!settings.onlineLookups) return false;
     final before = [for (final n in tree.nodes) n.albumSingle];
-    tree.markAlbumSingles(await _albumTracks(tree));
+    tree.markAlbumSingles(await _albumTracks(tree, _disco));
     unawaited(_disco.cache.save());
     return [for (final n in tree.nodes) n.albumSingle].join() != before.join();
   }
@@ -824,9 +838,211 @@ class Tagger extends ChangeNotifier {
       final votes = spellings[k]!.entries.toList()..sort((x, y) => y.value.compareTo(x.value));
       a.name = votes.first.key;
     }
+    for (final name in settings.addedArtists[root] ?? const <String>[]) {
+      groups.putIfAbsent(normaliseName(name), () => LibraryArtist(name)..added = true);
+    }
     artists = groups.values.toList()..sort((a, b) => b.paths.length.compareTo(a.paths.length));
     scanProgress = null;
+    unawaited(refreshCompletion());
     if (!_disposed) notifyListeners();
+  }
+
+  // ---- bubbles and the radial discography (tk-1cab) ---------------------
+
+  /// Artist photos and album covers, cached under [appDir].
+  late final ArtistArt art = ArtistArt(dir: appDir, fetch: _fetch);
+
+  bool _inRoot(String p) => p == root || p.startsWith('$root/');
+
+  /// [p] as the tree labels it: relative to the opened folder, or its last
+  /// two parts for a folder assigned from elsewhere.
+  String _rel(String p) {
+    if (p == root) return splitPath(root).$2;
+    if (_inRoot(p)) return p.substring(root.length + 1);
+    final parts = p.split('/').where((x) => x.isNotEmpty).toList();
+    return parts.length < 2 ? p : parts.sublist(parts.length - 2).join('/');
+  }
+
+  /// Tracks of [a] that are on an album: saved already, or placed on one by
+  /// a match (at any confidence: the bubble shows what is mapped, the swipe
+  /// takes what is unsure). What the bubble's size shows.
+  int ownedTracks(LibraryArtist a) => a.paths.where((p) {
+        if (!session.isPending(p)) return true;
+        if (albumOf(p)?.match?.assignment.pairs.containsKey(p) == true) return true;
+        return _placed.containsKey(p);
+      }).length;
+
+  /// Artist name (normalised) → (studio albums and EPs owned, in all), from
+  /// cached discographies only.
+  final Map<String, (int, int)> completion = {};
+
+  /// Recomputes [completion] for every artist from the cache (no network).
+  Future<void> refreshCompletion() async {
+    for (final a in [...?artists]) {
+      if (_disposed) return;
+      final tree = await treeFor(a.name, cacheOnly: true);
+      if (tree == null) continue;
+      final main = tree.nodes.where((n) => n.branch == Branch.studio || n.branch == Branch.ep);
+      completion[normaliseName(a.name)] = (main.where((n) => n.owned).length, main.length);
+    }
+    if (!_disposed) notifyListeners();
+  }
+
+  (int, int)? completionOf(LibraryArtist a) => completion[normaliseName(a.name)];
+
+  /// While [prepareArt] runs: (artists done, artists in all).
+  (int, int)? artProgress;
+  bool _arting = false;
+
+  /// Fetches every artist's photo that isn't cached yet. Only while online
+  /// lookups are on, like the rest of the prep.
+  Future<void> prepareArt() async {
+    if (!settings.onlineLookups || _arting || _disposed) return;
+    _arting = true;
+    try {
+      final all = [...?artists];
+      for (var i = 0; i < all.length; i++) {
+        if (!settings.onlineLookups || _disposed) break;
+        if (art.artistCached(all[i].name) != null) continue;
+        artProgress = (i, all.length);
+        await art.artist(all[i].name);
+        notifyListeners();
+      }
+    } finally {
+      _arting = false;
+      artProgress = null;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  /// Fetches the covers of [tree]'s main releases (and any owned one) that
+  /// aren't cached, calling [each] after every new one. Online only.
+  Future<void> fetchCovers(DiscographyTree tree, {void Function()? each}) async {
+    for (final n in tree.nodes) {
+      if (!settings.onlineLookups || _disposed) return;
+      if (!(n.owned || n.branch == Branch.studio || n.branch == Branch.ep)) continue;
+      if (art.coverCached(n.group.id) != null) continue;
+      if (await art.cover(n.group.id) != null) each?.call();
+    }
+  }
+
+  /// Tracks of release group [n] in the folder (on a match or placed), and
+  /// how many the album has (from the cached track list), for the radial
+  /// view's "12/14".
+  (int, int?) tracksOf(TreeNode n) {
+    final id = n.group.id;
+    final paths = <String>{};
+    int? total;
+    for (final a in _albums.values) {
+      final m = a.match;
+      if (m == null || (m.group?.id ?? m.release.releaseGroupId) != id) continue;
+      paths.addAll(m.assignment.pairs.keys);
+      total ??= m.release.tracks.length;
+    }
+    for (final MapEntry(key: p, value: pl) in _placed.entries) {
+      if (pl.group.id == id) paths.add(p);
+    }
+    if (total == null) {
+      final raw = _disco.cache.get('releases:$id');
+      if (raw != null) {
+        try {
+          final j = jsonDecode(raw);
+          if (j is List) {
+            for (final r in j) {
+              final rel = MbRelease.fromJson(r as Map);
+              if (rel.tracks.isNotEmpty) {
+                total = rel.tracks.length;
+                break;
+              }
+            }
+          }
+        } catch (_) {}
+      }
+    }
+    return (paths.length, total);
+  }
+
+  /// Adds [name] to the library by hand: it shows grey until folders are
+  /// assigned to its albums. Online, its discography and photo are fetched
+  /// now. Returns the added artist (or the one already there).
+  Future<LibraryArtist> addArtist(String name) async {
+    name = name.trim();
+    final key = normaliseName(name);
+    final list = artists ??= [];
+    var a = list.where((x) => normaliseName(x.name) == key).firstOrNull;
+    if (a == null) {
+      a = LibraryArtist(name)..added = true;
+      list.add(a);
+      final saved = settings.addedArtists.putIfAbsent(root, () => []);
+      if (!saved.any((x) => normaliseName(x) == key)) saved.add(name);
+      await settings.save();
+      notifyListeners();
+    }
+    if (settings.onlineLookups) {
+      await treeFor(name);
+      await art.artist(name);
+      await refreshCompletion();
+    }
+    return a;
+  }
+
+  /// Assigns folder [dir] to release group [n] of [artist] (a missing album
+  /// tapped on the discography): reads its audio files, matches them to
+  /// that album's track list and hangs the folder on the node. A folder
+  /// outside the opened one is read with it from then on. Nothing is
+  /// written to any file; the tracks wait for the album's confirm like any
+  /// other match. Returns null when it worked, else what went wrong.
+  Future<String?> assignFolder(String dir, TreeNode n, MbArtist artist) async {
+    final files = await scanFolder(dir, recursive: false);
+    if (files.isEmpty) return 'There are no audio files directly in that folder.';
+    final have = queue.toSet();
+    final fresh = [for (final p in files) if (!have.contains(p)) p];
+    if (fresh.isNotEmpty) {
+      queue.addAll(fresh);
+      audioDirs.add(dir);
+      _contexts.remove(dir);
+      _contextJobs.remove(dir);
+      if (!_inRoot(dir)) {
+        final extra = settings.extraFolders.putIfAbsent(root, () => []);
+        if (!extra.contains(dir)) extra.add(dir);
+        await settings.save();
+      }
+    }
+    final ctx = await _contextFor(dir);
+    final facts = [for (final f in ctx.files) if (files.contains(f.path)) f];
+    final m = await (settings.onlineLookups ? _disco : _discoCached)
+        .matchFolderTo(files: facts, artist: artist, group: n.group);
+    if (settings.onlineLookups) unawaited(_disco.cache.save());
+    if (m == null) {
+      return settings.onlineLookups
+          ? 'None of those files fit the track list of ${n.group.title}.'
+          : 'The track list of ${n.group.title} isn\'t downloaded yet. Go online and try again.';
+    }
+    // The folder belongs to this album now, whatever prep thought before.
+    _albums.removeWhere((_, a) => a.paths.any(files.contains));
+    for (final p in files) {
+      _placed.remove(p);
+    }
+    final paths = [...files]..sort();
+    _albums[paths.first] = AlbumMatchState(paths)
+      ..match = m
+      ..status = LookupStatus.ok;
+    final key = normaliseName(artist.name);
+    final list = artists ??= [];
+    final la = list.where((x) => normaliseName(x.name) == key).firstOrNull ??
+        (LibraryArtist(artist.name)..added = true);
+    if (!list.contains(la)) list.add(la);
+    for (final p in files) {
+      if (!la.paths.contains(p)) la.paths.add(p);
+    }
+    for (final p in files) {
+      final c = _cards[p];
+      if (c != null && c.loaded) _applyBeliefs(c, ctx);
+    }
+    cardEpoch++;
+    unawaited(refreshCompletion());
+    notifyListeners();
+    return null;
   }
 
   /// The artist a track files under on the library screen.

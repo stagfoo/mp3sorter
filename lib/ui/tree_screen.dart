@@ -1,19 +1,25 @@
 import 'dart:async';
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
 
 import 'package:flutter/material.dart';
 import 'package:stagfoo_design/stagfoo_design.dart';
 
+import '../core/discography.dart' show MbArtist;
 import '../core/discography_tree.dart';
+import 'radial_view.dart';
 import 'review_sheet.dart' show confidenceColour, showAlbumReview;
 import 'shelf.dart';
 import 'tagger.dart';
 import 'theme.dart';
 
-/// An artist's discography as a timeline: a trunk of years, each year's
-/// releases on their branch. Albums in the opened folder that matched light
-/// up with the folder they're in; the rest are grey, which makes the gaps in
-/// the collection visible. Read-only: nothing here writes a tag or moves a
-/// file.
+/// An artist's discography, three ways (tk-1cab): radial (the artist in the
+/// middle, releases around on branch-coloured lines), a timeline (a trunk
+/// of years), and by folder. Albums in the opened folder that matched light
+/// up; the rest are grey, which makes the gaps in the collection visible,
+/// and tapping a grey one assigns a folder to it. Nothing here writes a tag
+/// without the confirm review, and nothing moves a file.
 class TreeScreen extends StatefulWidget {
   const TreeScreen({
     super.key,
@@ -24,6 +30,11 @@ class TreeScreen extends StatefulWidget {
     this.refine,
     this.waiting,
     this.confirm,
+    this.photo,
+    this.cover,
+    this.fetchCovers,
+    this.tracks,
+    this.assign,
   });
 
   /// From a [Tagger]: its tree for [artist], online state and switch.
@@ -39,6 +50,17 @@ class TreeScreen extends StatefulWidget {
               if (t.session.isPending(p)) p
         }.length,
         confirm: (context, n) => confirmNode(context, t, n),
+        photo: () => t.art.artistCached(artist),
+        cover: t.art.coverCached,
+        fetchCovers: (tree, each) async {
+          if (t.settings.onlineLookups) {
+            await t.art.artist(artist);
+            each();
+          }
+          await t.fetchCovers(tree, each: each);
+        },
+        tracks: t.tracksOf,
+        assign: (context, n, a) => assignNode(context, t, n, a),
       );
 
   final String artist;
@@ -56,11 +78,30 @@ class TreeScreen extends StatefulWidget {
   /// Reviews and saves a matched album's tags in one go (the bulk confirm).
   final Future<void> Function(BuildContext, TreeNode)? confirm;
 
+  /// The artist's photo and a release group's cover, when cached.
+  final File? Function()? photo;
+  final File? Function(String groupId)? cover;
+
+  /// Downloads missing photo and covers (online only), calling back as each
+  /// one lands.
+  final Future<void> Function(DiscographyTree, VoidCallback)? fetchCovers;
+
+  /// (Tracks in the folder, tracks on the album) for a node.
+  final (int, int?) Function(TreeNode)? tracks;
+
+  /// Picks a folder for a missing album and matches it; true if it lit up.
+  final Future<bool> Function(BuildContext, TreeNode, MbArtist)? assign;
+
   @override
   State<TreeScreen> createState() => _TreeScreenState();
 }
 
+enum _View { radial, timeline, folders }
+
 class _TreeScreenState extends State<TreeScreen> {
+  _View _view = _View.radial;
+  TreeNode? _selected;
+
   late Future<DiscographyTree?> _tree = _load();
 
   /// Branches shown; studio albums and EPs to start, as the trunk most
@@ -79,6 +120,11 @@ class _TreeScreenState extends State<TreeScreen> {
     if (tree != null && refine != null) {
       unawaited(refine(tree).then((changed) {
         if (changed && mounted) setState(() {});
+      }));
+    }
+    if (tree != null) {
+      unawaited(widget.fetchCovers?.call(tree, () {
+        if (mounted) setState(() {});
       }));
     }
     return tree;
@@ -146,81 +192,275 @@ class _TreeScreenState extends State<TreeScreen> {
       final (o, a) = cov[n.branch] ?? (0, 0);
       cov[n.branch] = (o + (n.owned ? 1 : 0), a + 1);
     }
-    final years = tree.timeline.entries
-        .map((e) => MapEntry(e.key, {
-              for (final b in e.value.entries)
-                if (b.value.where(_visible).toList() case final ns when ns.isNotEmpty) b.key: ns
-            }))
-        .where((e) => e.value.isNotEmpty)
-        .toList();
     final shown = tree.nodes.where((n) => _shown.contains(n.branch) && _onBranch(n));
     final owned = shown.where((n) => n.owned).length;
     final missing = shown.length - owned;
     final hiddenSingles =
         tree.nodes.where((n) => n.branch == Branch.single && n.albumSingle && !n.owned).length;
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
-      children: [
-        Text(
-          owned == 0
-              ? (tree.nodes.any((n) => n.owned)
-                  ? 'None of the releases shown are in your collection.'
-                  : 'None of this artist\'s releases matched a folder yet.')
-              : '$owned of ${shown.length} ${_shown.length == 1 ? _shown.first.label.toLowerCase() : 'releases shown'} are in your collection.',
-          textAlign: TextAlign.center,
-          style: const TextStyle(color: Palette.textDim, fontSize: 13),
+    if (_selected != null && !_visible(_selected!)) _selected = null;
+    final header = <Widget>[
+      Center(
+        child: SegmentedButton<_View>(
+          segments: const [
+            ButtonSegment(value: _View.radial, icon: Icon(Icons.hub_outlined), label: Text('Radial')),
+            ButtonSegment(value: _View.timeline, icon: Icon(Icons.timeline), label: Text('Timeline')),
+            ButtonSegment(value: _View.folders, icon: Icon(Icons.folder_outlined), label: Text('Folders')),
+          ],
+          selected: {_view},
+          showSelectedIcon: false,
+          onSelectionChanged: (v) => setState(() => _view = v.first),
         ),
-        const SizedBox(height: 10),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          alignment: WrapAlignment.center,
+      ),
+      const SizedBox(height: 8),
+      Text(
+        owned == 0
+            ? (tree.nodes.any((n) => n.owned)
+                ? 'None of the releases shown are in your collection.'
+                : 'None of this artist\'s releases matched a folder yet. Tap a grey one to assign its folder.')
+            : '$owned of ${shown.length} ${_shown.length == 1 ? _shown.first.label.toLowerCase() : 'releases shown'} are in your collection.',
+        textAlign: TextAlign.center,
+        style: const TextStyle(color: Palette.textDim, fontSize: 13),
+      ),
+      const SizedBox(height: 8),
+      // The branch chips are the radial view's legend: each dot is its
+      // branch's line colour.
+      Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        alignment: WrapAlignment.center,
+        children: [
+          for (final b in Branch.values)
+            if (cov[b] case (final o, final a))
+              FilterChip(
+                visualDensity: VisualDensity.compact,
+                avatar: CircleAvatar(radius: 5, backgroundColor: branchColour(b)),
+                showCheckmark: false,
+                label: Text('${b.label} $o/$a'),
+                selected: _shown.contains(b),
+                onSelected: (v) => setState(() => v ? _shown.add(b) : _shown.remove(b)),
+              ),
+          if (missing > 0)
+            FilterChip(
+              visualDensity: VisualDensity.compact,
+              label: Text('Missing $missing'),
+              selected: _missing,
+              onSelected: (v) => setState(() => _missing = v),
+            ),
+          if (_shown.contains(Branch.single) && hiddenSingles > 0)
+            FilterChip(
+              visualDensity: VisualDensity.compact,
+              label: Text('Singles from albums $hiddenSingles'),
+              selected: _albumSingles,
+              onSelected: (v) => setState(() => _albumSingles = v),
+            ),
+        ],
+      ),
+    ];
+    final visible = tree.nodes.where(_visible).toList();
+    switch (_view) {
+      case _View.radial:
+        return Column(
           children: [
-            for (final b in Branch.values)
-              if (cov[b] case (final o, final a))
-                FilterChip(
-                  label: Text('${b.label} $o/$a'),
-                  selected: _shown.contains(b),
-                  onSelected: (v) => setState(() => v ? _shown.add(b) : _shown.remove(b)),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+              child: Column(children: header),
+            ),
+            Expanded(
+              child: visible.isEmpty
+                  ? const Center(
+                      child: Text('Nothing to show with these filters.',
+                          style: TextStyle(color: Palette.textDim, fontSize: 13)))
+                  : RadialDiscography(
+                      artist: tree.artist.name,
+                      nodes: visible,
+                      selected: _selected,
+                      onSelect: (n) => setState(() => _selected = n),
+                      photo: widget.photo?.call(),
+                      cover: widget.cover,
+                      tracks: widget.tracks,
+                    ),
+            ),
+            _detail(tree),
+          ],
+        );
+      case _View.timeline:
+        final years = tree.timeline.entries
+            .map((e) => MapEntry(e.key, {
+                  for (final b in e.value.entries)
+                    if (b.value.where(_visible).toList() case final ns when ns.isNotEmpty) b.key: ns
+                }))
+            .where((e) => e.value.isNotEmpty)
+            .toList();
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
+          children: [
+            ...header,
+            if (!_missing && owned == 0)
+              const Padding(
+                padding: EdgeInsets.only(top: 24),
+                child: Text('Nothing here is in your collection yet.',
+                    textAlign: TextAlign.center, style: TextStyle(color: Palette.textDim, fontSize: 13)),
+              ),
+            const SizedBox(height: 16),
+            for (final (i, MapEntry(key: year, value: branches)) in years.indexed)
+              _year(year, branches, tree, last: i == years.length - 1),
+          ],
+        );
+      case _View.folders:
+        final rows = <(String, TreeNode, double)>[
+          for (final n in tree.nodes)
+            for (final f in n.folders.entries) (f.key, n, f.value)
+        ]..sort((a, b) => a.$1.toLowerCase().compareTo(b.$1.toLowerCase()));
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
+          children: [
+            ...header,
+            const SizedBox(height: 16),
+            if (rows.isEmpty)
+              const Text('No folder is mapped to this artist\'s releases yet.',
+                  textAlign: TextAlign.center, style: TextStyle(color: Palette.textDim, fontSize: 13)),
+            for (final (folder, n, conf) in rows)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Glass(
+                  padding: EdgeInsets.zero,
+                  radius: 16,
+                  child: ListTile(
+                    leading: Icon(Icons.folder, color: branchColour(n.branch)),
+                    title: Text(folder, maxLines: 2, overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                    subtitle: Text(
+                      '${n.group.title} (${n.group.year ?? '?'}) · ${n.branch.label} · ${(conf * 100).round()}%',
+                      style: const TextStyle(color: Palette.textDim, fontSize: 12),
+                    ),
+                    onTap: () => setState(() {
+                      _selected = n;
+                      _view = _View.radial;
+                      _shown.add(n.branch);
+                    }),
+                  ),
                 ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          alignment: WrapAlignment.center,
-          children: [
-            if (missing > 0)
-              FilterChip(
-                label: Text('Missing $missing'),
-                selected: _missing,
-                onSelected: (v) => setState(() => _missing = v),
-              ),
-            if (_shown.contains(Branch.single) && hiddenSingles > 0)
-              FilterChip(
-                label: Text('Singles from albums $hiddenSingles'),
-                selected: _albumSingles,
-                onSelected: (v) => setState(() => _albumSingles = v),
               ),
           ],
-        ),
-        if (!_missing && owned == 0)
-          const Padding(
-            padding: EdgeInsets.only(top: 24),
-            child: Text('Nothing here is in your collection yet.',
-                textAlign: TextAlign.center, style: TextStyle(color: Palette.textDim, fontSize: 13)),
+        );
+    }
+  }
+
+  /// The panel under the radial graph: the selected release, what's in the
+  /// folder of it, and its one action (confirm, or assign a folder).
+  Widget _detail(DiscographyTree tree) {
+    final n = _selected;
+    final Widget child;
+    if (n == null) {
+      final owned = tree.nodes.where((x) => x.owned).length;
+      child = Row(children: [
+        const Icon(Icons.touch_app_outlined, color: Palette.textDim),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Text(
+            '${tree.artist.name}: $owned of ${tree.nodes.length} releases in your collection. '
+            'Tap an album for its details; tap a grey one to assign its folder.',
+            style: const TextStyle(color: Palette.textDim, fontSize: 13),
           ),
-        const SizedBox(height: 16),
-        for (final (i, MapEntry(key: year, value: branches)) in years.indexed)
-          _year(year, branches, last: i == years.length - 1),
-      ],
+        ),
+      ]);
+    } else {
+      final (have, total) = widget.tracks?.call(n) ?? (0, null);
+      final wait = n.owned ? (widget.waiting?.call(n) ?? 0) : 0;
+      final best = n.folders.entries.fold<MapEntry<String, double>?>(
+          null, (a, b) => a == null || b.value > a.value ? b : a);
+      final cover = widget.cover?.call(n.group.id);
+      child = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(SfRadius.md),
+              child: SizedBox.square(
+                dimension: 56,
+                child: cover != null
+                    ? Image.file(cover, fit: BoxFit.cover)
+                    : Container(color: branchColour(n.branch).withValues(alpha: 0.25),
+                        child: const Icon(Icons.album_outlined)),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(n.group.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+                  const SizedBox(height: 2),
+                  Text(
+                    '${n.group.year ?? 'Year unknown'} · ${n.branch.label}'
+                    '${total != null ? ' · $have of $total tracks' : (have > 0 ? ' · $have tracks' : '')}',
+                    style: const TextStyle(color: Palette.textDim, fontSize: 12),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: 'Close',
+              icon: const Icon(Icons.close),
+              onPressed: () => setState(() => _selected = null),
+            ),
+          ]),
+          const SizedBox(height: 8),
+          Text(
+            n.owned
+                ? '${best!.key} · ${(best.value * 100).round()}% match'
+                    '${n.folders.length > 1 ? ' · ${n.folders.length} folders' : ''}'
+                : 'Not in your collection. If you have it in a folder somewhere, assign it.',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Palette.textDim, fontSize: 12),
+          ),
+          if (n.editions.values.toSet() case final eds when eds.isNotEmpty)
+            Text('Edition: ${eds.join(', ')}',
+                maxLines: 1, overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Palette.textDim, fontSize: 12)),
+          const SizedBox(height: 10),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            if (wait > 0 && widget.confirm != null)
+              SfPill(
+                label: 'Confirm $wait ${wait == 1 ? 'track' : 'tracks'}',
+                icon: Icons.done_all,
+                accent: true,
+                onPressed: () async {
+                  await widget.confirm!(context, n);
+                  if (mounted) setState(() {});
+                },
+              ),
+            if (widget.assign != null)
+              SfPill(
+                label: n.owned ? 'Assign another folder' : 'Assign a folder',
+                icon: Icons.create_new_folder_outlined,
+                accent: !n.owned,
+                onPressed: () async {
+                  final ok = await widget.assign!(context, n, tree.artist);
+                  if (ok && mounted) _reload();
+                },
+              ),
+          ]),
+        ],
+      );
+    }
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+        child: Glass(padding: const EdgeInsets.all(14), child: child),
+      ),
     );
   }
 
   /// One year on the trunk: a dot and the year, the trunk line running down
   /// beside its releases.
-  Widget _year(int? year, Map<Branch, List<TreeNode>> branches, {required bool last}) {
+  Widget _year(int? year, Map<Branch, List<TreeNode>> branches, DiscographyTree tree, {required bool last}) {
     final any = branches.values.expand((n) => n).any((n) => n.owned);
     return IntrinsicHeight(
       child: Row(
@@ -256,7 +496,7 @@ class _TreeScreenState extends State<TreeScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   for (final e in branches.entries)
-                    for (final n in e.value) _node(n),
+                    for (final n in e.value) _node(n, tree),
                 ],
               ),
             ),
@@ -266,7 +506,7 @@ class _TreeScreenState extends State<TreeScreen> {
     );
   }
 
-  Widget _node(TreeNode n) {
+  Widget _node(TreeNode n, DiscographyTree tree) {
     final wait = n.owned ? (widget.waiting?.call(n) ?? 0) : 0;
     final best = n.folders.entries.fold<MapEntry<String, double>?>(
         null, (a, b) => a == null || b.value > a.value ? b : a);
@@ -316,6 +556,17 @@ class _TreeScreenState extends State<TreeScreen> {
                   },
                 ),
               ],
+              if (!n.owned && widget.assign != null) ...[
+                const SizedBox(height: 8),
+                SfPill(
+                  label: 'Assign a folder',
+                  icon: Icons.create_new_folder_outlined,
+                  onPressed: () async {
+                    final ok = await widget.assign!(context, n, tree.artist);
+                    if (ok && mounted) _reload();
+                  },
+                ),
+              ],
               if (n.editions.values.toSet() case final eds when eds.isNotEmpty)
                 Text(
                   'Edition: ${eds.join(', ')}',
@@ -358,4 +609,21 @@ Future<void> confirmNode(BuildContext context, Tagger t, TreeNode n) async {
           : 'Saved $written, $failed could not be written'),
     ));
   }
+}
+
+/// Assigning a folder to a missing album: the system folder picker, then
+/// the folder's files matched to that album's track list. Says what
+/// happened; true if the album lit up.
+Future<bool> assignNode(BuildContext context, Tagger t, TreeNode n, MbArtist artist) async {
+  final messenger = ScaffoldMessenger.of(context);
+  final dir = await FilePicker.getDirectoryPath(dialogTitle: 'Folder with ${n.group.title}');
+  if (dir == null) return false;
+  final problem = await t.assignFolder(dir, n, artist);
+  final (have, total) = t.tracksOf(n);
+  messenger.showSnackBar(SnackBar(
+    content: Text(problem ??
+        '${n.group.title}: $have${total == null ? '' : ' of $total'} tracks matched. '
+            'Confirm them from the album to save the tags.'),
+  ));
+  return problem == null;
 }

@@ -15,7 +15,8 @@ Prepared from the release build (1.0.15) and the code. Merged permissions:
 **For Al to confirm before submitting**: Play counts data as *collected* when
 the app sends it off the device, even to a third party the developer never
 hears from. With online lookups on (off by default), track titles, artist and
-album names go to MusicBrainz, and optionally a fingerprint to AcoustID. That
+album names go to MusicBrainz, artist names to Deezer (for artist photos),
+and optionally a fingerprint to AcoustID. That
 reads as collection of "Audio files: music files" information, optional,
 for app functionality, not shared (each transfer is the user's own action to
 a service they switched on), encrypted in transit.
