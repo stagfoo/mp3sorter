@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:stagfoo_design/stagfoo_design.dart';
 
 import '../core/discography_tree.dart';
-import 'review_sheet.dart' show confidenceColour;
+import 'review_sheet.dart' show confidenceColour, showAlbumReview;
 import 'shelf.dart';
 import 'tagger.dart';
 import 'theme.dart';
@@ -22,6 +22,8 @@ class TreeScreen extends StatefulWidget {
     required this.online,
     required this.goOnline,
     this.refine,
+    this.waiting,
+    this.confirm,
   });
 
   /// From a [Tagger]: its tree for [artist], online state and switch.
@@ -31,6 +33,12 @@ class TreeScreen extends StatefulWidget {
         online: () => t.settings.onlineLookups,
         goOnline: () => t.setOnline(true),
         refine: t.fillAlbumSingles,
+        waiting: (n) => {
+          for (final a in t.albumsForGroup(n.group.id))
+            for (final p in a.paths)
+              if (t.session.isPending(p)) p
+        }.length,
+        confirm: (context, n) => confirmNode(context, t, n),
       );
 
   final String artist;
@@ -41,6 +49,12 @@ class TreeScreen extends StatefulWidget {
   /// Fills in what the first load left out (album tracklists, to tell
   /// album singles apart); true if the tree changed.
   final Future<bool> Function(DiscographyTree)? refine;
+
+  /// Tracks of [TreeNode]'s matched folders still waiting to be saved.
+  final int Function(TreeNode)? waiting;
+
+  /// Reviews and saves a matched album's tags in one go (the bulk confirm).
+  final Future<void> Function(BuildContext, TreeNode)? confirm;
 
   @override
   State<TreeScreen> createState() => _TreeScreenState();
@@ -253,6 +267,7 @@ class _TreeScreenState extends State<TreeScreen> {
   }
 
   Widget _node(TreeNode n) {
+    final wait = n.owned ? (widget.waiting?.call(n) ?? 0) : 0;
     final best = n.folders.entries.fold<MapEntry<String, double>?>(
         null, (a, b) => a == null || b.value > a.value ? b : a);
     return Padding(
@@ -290,6 +305,17 @@ class _TreeScreenState extends State<TreeScreen> {
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(color: Palette.textDim, fontSize: 12),
               ),
+              if (wait > 0 && widget.confirm != null) ...[
+                const SizedBox(height: 8),
+                SfPill(
+                  label: 'Confirm $wait ${wait == 1 ? 'track' : 'tracks'}',
+                  icon: Icons.done_all,
+                  onPressed: () async {
+                    await widget.confirm!(context, n);
+                    if (mounted) setState(() {});
+                  },
+                ),
+              ],
               if (n.editions.values.toSet() case final eds when eds.isNotEmpty)
                 Text(
                   'Edition: ${eds.join(', ')}',
@@ -302,5 +328,34 @@ class _TreeScreenState extends State<TreeScreen> {
         ),
       ),
     );
+  }
+}
+
+/// The bulk confirm: for each folder matched to [n] with tracks waiting,
+/// shows exactly what would change (the swipe-up review) and saves what the
+/// person approves, as one undoable group per album.
+Future<void> confirmNode(BuildContext context, Tagger t, TreeNode n) async {
+  final messenger = ScaffoldMessenger.of(context);
+  var written = 0, failed = 0;
+  for (final a in t.albumsForGroup(n.group.id)) {
+    final plan = await t.planAlbum(a);
+    if (plan.isEmpty || !context.mounted) continue;
+    final res = await showAlbumReview(
+      context,
+      album: n.group.title,
+      plan: plan,
+      replan: (replace) => t.planAlbum(a, replaceDifferent: replace),
+    );
+    if (res == null) continue;
+    final (w, f) = await t.confirmAlbum(res.plan);
+    written += w;
+    failed += f;
+  }
+  if (written + failed > 0) {
+    messenger.showSnackBar(SnackBar(
+      content: Text(failed == 0
+          ? 'Saved $written ${written == 1 ? 'track' : 'tracks'} of ${n.group.title}'
+          : 'Saved $written, $failed could not be written'),
+    ));
   }
 }

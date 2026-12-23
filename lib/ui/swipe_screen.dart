@@ -268,14 +268,14 @@ class _SwipeScreenState extends State<SwipeScreen> {
   Widget _done() {
     return CritterState(
       mood: 'success',
-      title: 'Folder done',
+      title: t.only == null ? 'Folder done' : 'Leftovers sorted',
       message: '${t.doneCount} saved · ${t.skippedCount} skipped',
       actions: [
         if (t.skippedCount > 0)
           OutlinedButton(onPressed: t.back, child: const Text('Revisit skipped')),
         FilledButton(
           onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Choose another folder'),
+          child: const Text('Back to the library'),
         ),
       ],
     );
@@ -283,7 +283,7 @@ class _SwipeScreenState extends State<SwipeScreen> {
 
   Widget _working() {
     final c = t.current!;
-    final total = t.queue.length;
+    final total = t.queueTotal;
     final position = total - t.pendingCount + 1;
     return LayoutBuilder(builder: (context, box) {
       final cardWidth = math.min(box.maxWidth * 0.68, 320.0);
