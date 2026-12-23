@@ -1,0 +1,146 @@
+{
+  "app": "mp3sorter",
+  "mood": "night",
+  "built": "2026-12-23T07:51:59.578Z",
+  "tool": "stagfoo-design web/play.html",
+  "icon": "icon-512.png (kept)",
+  "files": [
+    {
+      "file": "feature-graphic.png",
+      "set": "feature",
+      "w": 1024,
+      "h": 500,
+      "bytes": 413515,
+      "saved": true,
+      "notes": [
+        "name, tagline and chips from the landing page; critter (happy)"
+      ]
+    },
+    {
+      "file": "phone/01.png",
+      "set": "phone",
+      "w": 1080,
+      "h": 1920,
+      "bytes": 947479,
+      "saved": true,
+      "notes": [
+        "01.png",
+        "headline from the landing page; critter: sitting on the ground, happy face"
+      ]
+    },
+    {
+      "file": "phone/02.png",
+      "set": "phone",
+      "w": 1080,
+      "h": 1920,
+      "bytes": 1041491,
+      "saved": true,
+      "notes": [
+        "\"Three swipes to a tidy library\" from the landing page; critter: running, success face"
+      ]
+    },
+    {
+      "file": "phone/03.png",
+      "set": "phone",
+      "w": 1080,
+      "h": 1920,
+      "bytes": 1062853,
+      "saved": true,
+      "notes": [
+        "\"It reads the folder like you would.\" from the landing page; critter: dancing, idle face"
+      ]
+    },
+    {
+      "file": "phone/04.png",
+      "set": "phone",
+      "w": 1080,
+      "h": 1920,
+      "bytes": 986347,
+      "saved": true,
+      "notes": [
+        "\"Your music stays on your phone.\" from the landing page; critter: sneaking, happy face"
+      ]
+    },
+    {
+      "file": "foldable/inner-1x1.png",
+      "set": "foldable",
+      "w": 2106,
+      "h": 2106,
+      "bytes": 1654803,
+      "saved": true,
+      "notes": [
+        "\"It reads the folder like you would.\" from the landing page; critter: sneaking, idle face"
+      ]
+    },
+    {
+      "file": "foldable/inner-4x3.png",
+      "set": "foldable",
+      "w": 2688,
+      "h": 2016,
+      "bytes": 2366704,
+      "saved": true,
+      "notes": [
+        "01.png",
+        "headline from the landing page; critter: dancing, happy face"
+      ]
+    },
+    {
+      "file": "foldable/cover-10x16.png",
+      "set": "foldable",
+      "w": 1260,
+      "h": 2016,
+      "bytes": 1151808,
+      "saved": true,
+      "notes": [
+        "01.png",
+        "headline from the landing page; critter: running, happy face"
+      ]
+    },
+    {
+      "file": "tablet-7/01.png",
+      "set": "tablet-7",
+      "w": 1200,
+      "h": 1920,
+      "bytes": 1075569,
+      "saved": true,
+      "notes": [
+        "01.png",
+        "headline from the landing page; critter: sitting on the ground, happy face"
+      ]
+    },
+    {
+      "file": "tablet-7/02.png",
+      "set": "tablet-7",
+      "w": 1920,
+      "h": 1200,
+      "bytes": 1086423,
+      "saved": true,
+      "notes": [
+        "\"Three swipes to a tidy library\" from the landing page; critter: running, success face"
+      ]
+    },
+    {
+      "file": "tablet-10/01.png",
+      "set": "tablet-10",
+      "w": 2560,
+      "h": 1600,
+      "bytes": 2143846,
+      "saved": true,
+      "notes": [
+        "01.png",
+        "headline from the landing page; critter: sitting on the ground, happy face"
+      ]
+    },
+    {
+      "file": "tablet-10/02.png",
+      "set": "tablet-10",
+      "w": 1600,
+      "h": 2560,
+      "bytes": 1818497,
+      "saved": true,
+      "notes": [
+        "\"Your music stays on your phone.\" from the landing page; critter: sneaking, happy face"
+      ]
+    }
+  ]
+}
