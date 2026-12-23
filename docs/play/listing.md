@@ -6,11 +6,11 @@ MP3 Sorter: Music Tag Editor
 
 ## Short description (80 max)
 
-Fix missing artist, album and year tags, one swipe at a time. No ads.
+Swipe to fix music tags offline. MP3, FLAC, Opus, album art.
 
 ## Full description (4000 max)
 
-Music folders fill up with tracks missing their artist, album or year. MP3 Sorter plays each track in a folder on its own card and fills the gaps for you, from where the file sits and what the tracks around it say. You check, and swipe.
+Music folders fill up with tracks missing their artist, album or year. MP3 Sorter plays each track in a folder on its own card and fills the gaps for you, from where the file sits and what the tracks around it say. You check, and swipe. It works offline, with no account and no ads.
 
 Swipe right to save, left to skip. Swipe up to save and give the rest of that album the same details, after a review of exactly what would change on each track.
 
@@ -32,6 +32,9 @@ It never overwrites quietly
 • Resumes where you left off in a big folder
 
 Online only if you want it
+See the whole discography
+Each artist's releases on a timeline, studio albums, EPs, live and compilations on their own branches. The albums you have light up, and the ones you don't show as gaps. Loose tracks are placed on the album they first came out on.
+
 Online lookups start switched off. Switch them on to look tracks up on MusicBrainz and match whole album folders against the artist's discography, with how many tracks matched and how sure the match is. With your own free keys, Discogs, AcoustID audio fingerprinting and Last.fm genres can help too. Answers are cached, so a folder looked up once works offline afterwards.
 
 No ads, no account, no tracking
