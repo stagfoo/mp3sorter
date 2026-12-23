@@ -34,8 +34,14 @@ void main() {
       ]) {
         final g = t.nodes.firstWhere((n) => n.group.title == title).group;
         t.place(folder, AlbumMatch(
-            group: g, release: MbRelease('x', title), assignment: const Assignment({}, [], 0), confidence: conf));
+            group: g, release: MbRelease('x', title == 'Us and Them' ? 'Us and Them (Deluxe Edition)' : title), assignment: const Assignment({}, [], 0), confidence: conf));
       }
+      final tracks = <String, List<String>>{};
+      for (final n in t.nodes) {
+        final r = (await d.releases(n.group.id)).where((r) => r.tracks.isNotEmpty).firstOrNull;
+        if (r != null) tracks[n.group.id] = [for (final x in r.tracks) x.title];
+      }
+      t.markAlbumSingles(tracks);
       return t;
     });
     await tester.pumpWidget(MaterialApp(
@@ -45,6 +51,13 @@ void main() {
     ));
     await tester.pump(const Duration(milliseconds: 100));
     await tester.pump(const Duration(milliseconds: 300));
+    if (Platform.environment['SINGLES'] != null) {
+      await tester.tap(find.textContaining('Singles '));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.textContaining('Studio albums '));
+      await tester.tap(find.textContaining('EPs '));
+      await tester.pump(const Duration(milliseconds: 300));
+    }
     final img = await captureImage(tester.binding.rootElement!);
     final bytes = await tester.runAsync(() => img.toByteData(format: ui.ImageByteFormat.png));
     File('/tmp/claude-1000/s/365241829825/scratchpad/tree.png').writeAsBytesSync(bytes!.buffer.asUint8List());

@@ -537,8 +537,8 @@ packages:
     dependency: "direct main"
     description:
       path: "."
-      ref: "0f998a7"
-      resolved-ref: "0f998a7fab6b86b3c6888e8e121e95cd97dc40d5"
+      ref: "7cc160a"
+      resolved-ref: "7cc160a2370d38942dce02ef1d412d35939aa235"
       url: "git@github.com:stagfoo/stagfoo-design.git"
     source: git
     version: "0.1.0"

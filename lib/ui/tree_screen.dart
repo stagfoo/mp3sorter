@@ -102,7 +102,7 @@ class _TreeScreenState extends State<TreeScreen> {
     final online = widget.online();
     return Center(
       child: CritterState(
-        mood: online ? 'sad' : 'offline',
+        mood: online ? 'empty' : 'offline',
         title: online ? 'No discography found' : 'Not downloaded yet',
         message: online
             ? 'MusicBrainz has no artist called "${widget.artist}", or it was busy.'
@@ -149,7 +149,9 @@ class _TreeScreenState extends State<TreeScreen> {
       children: [
         Text(
           owned == 0
-              ? 'None of this artist\'s releases matched a folder yet.'
+              ? (tree.nodes.any((n) => n.owned)
+                  ? 'None of the releases shown are in your collection.'
+                  : 'None of this artist\'s releases matched a folder yet.')
               : '$owned of ${shown.length} ${_shown.length == 1 ? _shown.first.label.toLowerCase() : 'releases shown'} are in your collection.',
           textAlign: TextAlign.center,
           style: const TextStyle(color: Palette.textDim, fontSize: 13),

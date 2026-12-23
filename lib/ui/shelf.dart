@@ -9,10 +9,12 @@ import 'package:flutter/material.dart';
 import 'package:stagfoo_design/stagfoo_design.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'mascot.dart';
 import 'theme.dart';
 
+export 'mascot.dart' show Critter3D, critterName;
+
 /// The mascot's key in stagfoo-design's tokens.json (pinned: #981744).
-const critterName = 'mp3sorter';
 
 const privacyPolicyUrl = 'https://stagfoo.com/privacy/mp3sorter';
 const feedbackUrl = 'https://stagfoo.com/mp3sorter/feedback';
@@ -50,14 +52,13 @@ class CritterState extends StatelessWidget {
   final double size;
 
   @override
-  Widget build(BuildContext context) => SfStateView(
-        name: critterName,
+  Widget build(BuildContext context) => CritterStateView(
         mood: mood,
         title: title,
         message: message,
         say: say,
         actions: actions,
-        critterSize: size,
+        size: size,
       );
 }
 
@@ -177,7 +178,7 @@ class ManifestoScreen extends StatelessWidget {
                 ),
               ),
             const SizedBox(height: 8),
-            const Center(child: SfCritter(name: critterName, mood: 'happy', size: 64)),
+            const Center(child: Critter3D(mood: 'happy', size: 64)),
           ],
         ),
       ),
