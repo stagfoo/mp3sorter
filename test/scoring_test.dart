@@ -134,6 +134,24 @@ void main() {
       expect(a.confidence, lessThan(0.9), reason: 'one file of four is unexplained');
     });
 
+    test('a few favourites from a big box set are still a confident match', () {
+      final tracks = [
+        for (var i = 1; i <= 84; i++) ReleaseTrack(position: i, title: 'Song $i', seconds: 150 + i * 3),
+      ];
+      final files = [
+        for (final i in [3, 17, 40, 41, 66, 80])
+          FileFacts(path: 's$i.mp3', title: 'song $i', seconds: 150 + i * 3),
+      ];
+      final a = assignTracks(files, tracks);
+      expect(a.pairs.length, 6);
+      expect(a.confidence, greaterThan(0.5), reason: 'every file fits its track');
+      // Ranking still prefers a release the folder fills.
+      final small = assignTracks(files, [
+        for (final i in [3, 17, 40, 41, 66, 80]) ReleaseTrack(position: i, title: 'Song $i', seconds: 150 + i * 3),
+      ]);
+      expect(small.rank, greaterThan(a.rank));
+    });
+
     test('lengths alone tell untitled files apart', () {
       const tracks = [
         ReleaseTrack(position: 1, title: 'A', seconds: 100),

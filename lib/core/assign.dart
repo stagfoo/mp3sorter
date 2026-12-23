@@ -91,20 +91,27 @@ class Assignment {
   final List<String> unmatchedFiles;
   final int trackCount;
 
-  /// 0–1: how good the release is as an explanation of the folder. Mean pair
-  /// score, scaled by how much of the folder it covers, with a mild penalty
-  /// when the release has many more tracks than the folder (a deluxe
-  /// edition is a fine match for a standard rip, but less likely than the
-  /// standard one).
-  double get confidence {
+  /// For choosing between releases: [confidence] with a firm penalty when
+  /// the release has many more tracks than the folder, so a standard
+  /// edition beats the deluxe one for a standard rip.
+  double get rank => _score(1 / (1 + 0.04 * _extra));
+
+  /// 0–1: how sure the folder is this release. Mean pair score, scaled by
+  /// how much of the folder it covers, with only a mild penalty for tracks
+  /// the folder doesn't have, floored at 0.6: six favourites ripped from an
+  /// 84-track box set that all fit their tracks are that box set, and the
+  /// firm penalty scored them 16%.
+  double get confidence => _score(math.max(0.6, 1 / (1 + 0.01 * _extra)));
+
+  int get _extra => math.max(0, trackCount - pairs.length - unmatchedFiles.length);
+
+  double _score(double sizeFactor) {
     final files = pairs.length + unmatchedFiles.length;
     if (files == 0 || pairs.isEmpty) return 0;
     final mean =
         pairs.values.fold(0.0, (s, p) => s + p.$2.score) / pairs.length;
     final coverage = pairs.length / files;
-    final extra = math.max(0, trackCount - files);
-    final sizePenalty = 1 / (1 + 0.04 * extra);
-    return mean * coverage * sizePenalty;
+    return mean * coverage * sizeFactor;
   }
 }
 
