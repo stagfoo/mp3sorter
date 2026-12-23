@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mp3sorter/core/assign.dart';
 import 'package:mp3sorter/core/discography.dart';
 import 'package:mp3sorter/core/evidence.dart';
+import 'package:mp3sorter/core/fuzzy.dart';
 import 'package:mp3sorter/core/net.dart';
 
 String fx(String n) => File('test/fixtures/$n').readAsStringSync();
@@ -108,4 +109,48 @@ void main() {
     expect(d.cache.length, 0);
     expect(n, 2, reason: 'one retry');
   }, timeout: const Timeout(Duration(seconds: 20)));
+
+  group('placeLooseFiles', () {
+    Discography offline() {
+      final cache = LookupCache(null);
+      cache.put('artist:${normaliseName('Red Hot Chili Peppers')}',
+          jsonEncode(const MbArtist('rhcp', 'Red Hot Chili Peppers').toJson()));
+      cache.put('groups:rhcp', jsonEncode([
+        const MbReleaseGroup('gh', 'Greatest Hits', type: 'Album', secondary: ['Compilation'], year: 2003).toJson(),
+        const MbReleaseGroup('boot', '4 Dirty Birds (Live)', type: 'Album').toJson(), // undated bootleg
+        const MbReleaseGroup('bssm', 'Blood Sugar Sex Magik', type: 'Album', year: 1991).toJson(),
+        const MbReleaseGroup('ep', 'Give It Away EP', type: 'EP', year: 1992).toJson(),
+      ]));
+      MbRelease rel(String id, String rg, List<ReleaseTrack> t) => MbRelease(id, id, releaseGroupId: rg, tracks: t);
+      cache.put('releases:bssm', jsonEncode([rel('r1', 'bssm', const [
+            ReleaseTrack(position: 9, title: 'Give It Away', seconds: 283),
+            ReleaseTrack(position: 5, title: 'Suck My Kiss', seconds: 217),
+          ]).toJson()]));
+      cache.put('releases:ep', jsonEncode([rel('r2', 'ep', const [
+            ReleaseTrack(position: 1, title: 'Give It Away', seconds: 283),
+            ReleaseTrack(position: 6, title: 'Soul to Squeeze', seconds: 290),
+          ]).toJson()]));
+      cache.put('releases:boot', jsonEncode([rel('r3', 'boot', const [
+            ReleaseTrack(position: 7, title: 'Under the Bridge'),
+          ]).toJson()]));
+      return Discography(fetch: (_) async => throw 'offline', cache: cache, pacer: Pacer())..cacheOnly = true;
+    }
+
+    test('songs go to their studio album first, then an EP; bootlegs and track numbers are ignored', () async {
+      final got = await placeLooseFiles(offline(), const [
+        FileFacts(path: 'a', title: 'give it away', seconds: 284, trackNumber: 2),
+        FileFacts(path: 'b', title: 'Soul To Squeeze', seconds: 291),
+        FileFacts(path: 'c', title: 'Under the Bridge', seconds: 264),
+        FileFacts(path: 'd', title: 'Suck My Kiss', seconds: 260), // 43 s off: another edit
+      ], 'Red Hot Chili Peppers');
+      expect(got['a']!.group.title, 'Blood Sugar Sex Magik');
+      expect(got['a']!.track.position, 9);
+      expect(got['b']!.group.title, 'Give It Away EP');
+      expect(got.containsKey('c'), isFalse, reason: 'only an undated bootleg has it');
+      expect(got.containsKey('d'), isFalse, reason: 'too far off in length');
+      final ev = got['a']!.evidence();
+      expect(ev.firstWhere((e) => e.field == Field.album).value, 'Blood Sugar Sex Magik');
+      expect(ev.firstWhere((e) => e.field == Field.year).value, 1991);
+    });
+  });
 }
