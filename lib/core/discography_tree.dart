@@ -8,6 +8,7 @@
 library;
 
 import 'discography.dart';
+import 'fuzzy.dart';
 
 /// Which branch of the tree a release group grows on.
 enum Branch {
@@ -48,6 +49,16 @@ class TreeNode {
 
   /// Folders matched to this release group: folder → match confidence.
   final Map<String, double> folders = {};
+
+  /// Folder → the edition (release title) it matched, only when that differs
+  /// from the group's title: a "Deluxe" or "20th Anniversary" pressing shows
+  /// on the node only if files actually match it.
+  final Map<String, String> editions = {};
+
+  /// For a single: one of its songs is on a studio album or EP of the same
+  /// artist, so the album already covers it. Non-album singles are the ones
+  /// worth showing by default.
+  bool albumSingle = false;
 
   bool get owned => folders.isNotEmpty;
 
@@ -90,8 +101,33 @@ class DiscographyTree {
   TreeNode? place(String folder, AlbumMatch match) {
     final id = match.group?.id ?? match.release.releaseGroupId;
     final n = id == null ? null : nodeFor(id);
-    n?.folders[folder] = match.confidence;
+    if (n == null) return null;
+    n.folders[folder] = match.confidence;
+    final t = match.release.title;
+    if (t.trim().toLowerCase() != n.group.title.trim().toLowerCase()) n.editions[folder] = t;
     return n;
+  }
+
+  /// Marks singles whose song is on a studio album or EP: its title matches
+  /// the album's title or one of its tracks in [tracksByGroup] (group id →
+  /// track titles; groups without a tracklist are just not checked).
+  void markAlbumSingles(Map<String, List<String>> tracksByGroup) {
+    final keys = <String>{};
+    for (final n in nodes) {
+      if (n.branch != Branch.studio && n.branch != Branch.ep) continue;
+      keys.add(songKey(n.group.title));
+      for (final t in tracksByGroup[n.group.id] ?? const <String>[]) {
+        keys.add(songKey(t));
+      }
+    }
+    keys.remove('');
+    for (final n in nodes) {
+      // A double A-side ("Jumpsuit / Nico and the Niners") counts if any of
+      // its songs is on an album.
+      if (n.branch == Branch.single) {
+        n.albumSingle = n.group.title.split(' / ').any((t) => keys.contains(songKey(t)));
+      }
+    }
   }
 
   /// Per branch: (nodes owned, nodes in all).
@@ -103,4 +139,20 @@ class DiscographyTree {
     }
     return out;
   }
+}
+
+final RegExp _versionTail = RegExp(
+    r'\s*([(\[].*?[)\]]|\s-\s.*(edit|version|mix|remaster|live|acoustic).*)\s*$',
+    caseSensitive: false);
+
+/// A song or record title folded for comparison, without trailing "(Radio
+/// Edit)", "[Remastered]" or " - Single Version".
+String songKey(String title) {
+  var t = title;
+  for (var i = 0; i < 3; i++) {
+    final c = t.replaceAll(_versionTail, '');
+    if (c == t) break;
+    t = c;
+  }
+  return normaliseName(t, dropFeaturing: true);
 }

@@ -228,7 +228,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ]),
             const SizedBox(height: 16),
-            const Center(child: SfCritter(name: critterName, mood: 'idle', size: 56)),
+            const Center(child: Critter3D(mood: 'idle', size: 56)),
           ],
         ),
       ),
