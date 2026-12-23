@@ -1,7 +1,7 @@
 {
   "app": "mp3sorter",
   "mood": "night",
-  "built": "2026-12-23T07:51:59.578Z",
+  "built": "2026-12-23T12:32:08.816Z",
   "tool": "stagfoo-design web/play.html",
   "icon": "icon-512.png (kept)",
   "files": [
@@ -10,7 +10,7 @@
       "set": "feature",
       "w": 1024,
       "h": 500,
-      "bytes": 413515,
+      "bytes": 413057,
       "saved": true,
       "notes": [
         "name, tagline and chips from the landing page; critter (happy)"
@@ -21,7 +21,7 @@
       "set": "phone",
       "w": 1080,
       "h": 1920,
-      "bytes": 947479,
+      "bytes": 946819,
       "saved": true,
       "notes": [
         "01.png",
@@ -33,7 +33,7 @@
       "set": "phone",
       "w": 1080,
       "h": 1920,
-      "bytes": 1041491,
+      "bytes": 1040977,
       "saved": true,
       "notes": [
         "\"Three swipes to a tidy library\" from the landing page; critter: running, success face"
@@ -44,7 +44,7 @@
       "set": "phone",
       "w": 1080,
       "h": 1920,
-      "bytes": 1062853,
+      "bytes": 1062241,
       "saved": true,
       "notes": [
         "\"It reads the folder like you would.\" from the landing page; critter: dancing, idle face"
@@ -55,7 +55,7 @@
       "set": "phone",
       "w": 1080,
       "h": 1920,
-      "bytes": 986347,
+      "bytes": 985652,
       "saved": true,
       "notes": [
         "\"Your music stays on your phone.\" from the landing page; critter: sneaking, happy face"
@@ -66,7 +66,7 @@
       "set": "foldable",
       "w": 2106,
       "h": 2106,
-      "bytes": 1654803,
+      "bytes": 1652849,
       "saved": true,
       "notes": [
         "\"It reads the folder like you would.\" from the landing page; critter: sneaking, idle face"
@@ -77,7 +77,7 @@
       "set": "foldable",
       "w": 2688,
       "h": 2016,
-      "bytes": 2366704,
+      "bytes": 2365263,
       "saved": true,
       "notes": [
         "01.png",
@@ -89,7 +89,7 @@
       "set": "foldable",
       "w": 1260,
       "h": 2016,
-      "bytes": 1151808,
+      "bytes": 1150664,
       "saved": true,
       "notes": [
         "01.png",
@@ -101,7 +101,7 @@
       "set": "tablet-7",
       "w": 1200,
       "h": 1920,
-      "bytes": 1075569,
+      "bytes": 1074792,
       "saved": true,
       "notes": [
         "01.png",
@@ -113,7 +113,7 @@
       "set": "tablet-7",
       "w": 1920,
       "h": 1200,
-      "bytes": 1086423,
+      "bytes": 1086320,
       "saved": true,
       "notes": [
         "\"Three swipes to a tidy library\" from the landing page; critter: running, success face"
@@ -124,7 +124,7 @@
       "set": "tablet-10",
       "w": 2560,
       "h": 1600,
-      "bytes": 2143846,
+      "bytes": 2142562,
       "saved": true,
       "notes": [
         "01.png",
@@ -136,7 +136,7 @@
       "set": "tablet-10",
       "w": 1600,
       "h": 2560,
-      "bytes": 1818497,
+      "bytes": 1817246,
       "saved": true,
       "notes": [
         "\"Your music stays on your phone.\" from the landing page; critter: sneaking, happy face"
