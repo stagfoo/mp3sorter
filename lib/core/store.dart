@@ -281,6 +281,14 @@ class Settings {
   String acoustIdKey = '';
   bool acoustIdEnabled = false;
 
+  /// Per opened folder: artists added by hand on the library (tk-1cab),
+  /// shown grey until folders are assigned to their albums.
+  Map<String, List<String>> addedArtists = {};
+
+  /// Per opened folder: folders outside it that the person assigned to an
+  /// album from the discography, read with it from then on.
+  Map<String, List<String>> extraFolders = {};
+
   static Future<Settings> load(Directory appDir) async {
     final s = Settings(File('${appDir.path}/settings.json'));
     final raw = await readJson(s._file!);
@@ -295,9 +303,17 @@ class Settings {
       s.discogsToken = raw['discogsToken'] as String? ?? '';
       s.acoustIdKey = raw['acoustIdKey'] as String? ?? '';
       s.acoustIdEnabled = raw['acoustIdEnabled'] as bool? ?? false;
+      s.addedArtists = _lists(raw['addedArtists']);
+      s.extraFolders = _lists(raw['extraFolders']);
     }
     return s;
   }
+
+  static Map<String, List<String>> _lists(Object? raw) => {
+        if (raw is Map)
+          for (final e in raw.entries)
+            if (e.key is String && e.value is List) e.key as String: (e.value as List).whereType<String>().toList()
+      };
 
   void touchFolder(String path) {
     recentFolders.remove(path);
@@ -318,6 +334,8 @@ class Settings {
       'discogsToken': discogsToken,
       'acoustIdKey': acoustIdKey,
       'acoustIdEnabled': acoustIdEnabled,
+      'addedArtists': addedArtists,
+      'extraFolders': extraFolders,
     });
   }
 }

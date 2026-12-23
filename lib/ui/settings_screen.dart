@@ -102,8 +102,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 title: const Text('Look things up online'),
                 subtitle: const Text(
                   'MusicBrainz: searches by title, and matches album folders to '
-                  'the artist\'s discography. Sends titles and names, nothing '
-                  'else. Answers are cached, so it works offline afterwards.',
+                  'the artist\'s discography; album covers from the Cover Art '
+                  'Archive and artist photos from Deezer. Sends titles and names, '
+                  'nothing else. Answers are cached, so it works offline afterwards.',
                 ),
                 value: s.onlineLookups,
                 onChanged: (v) {

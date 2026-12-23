@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:stagfoo_design/stagfoo_design.dart';
 
+import 'artist_bubbles.dart';
 import 'shelf.dart';
 import 'swipe_screen.dart';
 import 'tagger.dart';
@@ -27,7 +28,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     t.addListener(_changed);
     () async {
       await t.scanLibrary();
-      await t.prepareAlbums();
+      await _prep();
     }();
   }
 
@@ -35,6 +36,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
   void dispose() {
     t.removeListener(_changed);
     super.dispose();
+  }
+
+  /// The online prep: albums matched, then artist photos. Nothing runs
+  /// while online lookups are off.
+  Future<void> _prep() async {
+    await t.prepareAlbums();
+    await t.refreshCompletion();
+    await t.prepareArt();
   }
 
   void _changed() {
@@ -49,9 +58,47 @@ class _LibraryScreenState extends State<LibraryScreen> {
     t.focus(null);
   }
 
-  Future<void> _tree(LibraryArtist a) async {
-    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => TreeScreen.of(t, a.name)));
+  Future<void> _tree(String name) async {
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => TreeScreen.of(t, name)));
     if (mounted) setState(() {});
+  }
+
+  /// "Add artist": typed in, their discography and photo fetched now when
+  /// online; the bubble shows grey until folders are assigned to albums.
+  Future<void> _add() async {
+    final ctl = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Add an artist'),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          textCapitalization: TextCapitalization.words,
+          decoration: const InputDecoration(labelText: 'Artist name'),
+          onSubmitted: (v) => Navigator.of(context).pop(v),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.of(context).pop(ctl.text), child: const Text('Add')),
+        ],
+      ),
+    );
+    if (name == null || name.trim().isEmpty || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    if (t.settings.onlineLookups) {
+      messenger.showSnackBar(SnackBar(content: Text('Downloading ${name.trim()}\'s discography…')));
+    }
+    final a = await t.addArtist(name);
+    if (!mounted) return;
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(SnackBar(
+      content: Text(t.settings.onlineLookups
+          ? (t.completionOf(a) == null
+              ? 'Added ${a.name}, but MusicBrainz has no discography for that name.'
+              : 'Added ${a.name}. Tap it, then a grey album, to assign its folder.')
+          : 'Added ${a.name}. Go online to download their discography.'),
+    ));
   }
 
   @override
@@ -112,6 +159,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
                         'yet (albums looked up before still are). Everything is in the swipe.',
                 style: const TextStyle(color: Palette.textDim, fontSize: 13),
               ),
+              if (t.artProgress case (final i, final n)) ...[
+                const SizedBox(height: 10),
+                LinearProgressIndicator(value: n == 0 ? null : i / n),
+                const SizedBox(height: 4),
+                Text('Artist photos: ${i + 1} of $n',
+                    style: const TextStyle(color: Palette.textDim, fontSize: 12)),
+              ],
               if (prep != null) ...[
                 const SizedBox(height: 10),
                 LinearProgressIndicator(value: prep.$2 == 0 ? null : prep.$1 / prep.$2),
@@ -139,7 +193,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     SfPill(
                       label: 'Go online',
                       icon: Icons.cloud_outlined,
-                      onPressed: () => t.setOnline(true),
+                      onPressed: () async {
+                        await t.setOnline(true);
+                        await _prep();
+                      },
                     ),
                   if (placed > 0)
                     SfPill(
@@ -153,39 +210,37 @@ class _LibraryScreenState extends State<LibraryScreen> {
         ),
         const SizedBox(height: 16),
         if (artists.isEmpty)
-          const CritterState(
+          CritterState(
             mood: 'empty',
             title: 'No artists found',
             message: 'None of these tracks names an artist in its tags, folder or filename. '
-                'The swipe is the way through them.',
+                'The swipe is the way through them, or add an artist by hand.',
             size: 90,
+            actions: [SfPill(label: 'Add artist', icon: Icons.add, onPressed: _add)],
+          )
+        else ...[
+          const Text(
+            'Bigger bubbles: more of the artist on an album. The ring: how much of their discography you have.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Palette.textDim, fontSize: 12),
           ),
-        for (final a in artists) _artist(a),
+          const SizedBox(height: 12),
+          BubblePack(
+            artists: [for (final a in artists) _bubble(a)],
+            onTap: (b) => _tree(b.name),
+            onAdd: _add,
+          ),
+        ],
       ],
     );
   }
 
-  Widget _artist(LibraryArtist a) {
-    final waiting = a.paths.where(t.session.isPending).toList();
-    final placed = waiting.where(t.isPlaced).length;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Glass(
-        padding: EdgeInsets.zero,
-        radius: 16,
-        child: ListTile(
-          leading: const Icon(Icons.account_tree_outlined),
-          title: Text(a.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-          subtitle: Text(
-            waiting.isEmpty
-                ? '${a.paths.length} tracks, all done'
-                : '${a.paths.length} tracks · $placed of ${waiting.length} waiting placed',
-            style: const TextStyle(color: Palette.textDim, fontSize: 12),
-          ),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => _tree(a),
-        ),
-      ),
-    );
-  }
+  BubbleArtist _bubble(LibraryArtist a) => BubbleArtist(
+        name: a.name,
+        tracks: a.paths.length,
+        owned: t.ownedTracks(a),
+        photo: t.art.artistCached(a.name),
+        completion: t.completionOf(a),
+        added: a.added,
+      );
 }

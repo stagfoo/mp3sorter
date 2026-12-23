@@ -476,6 +476,30 @@ class Discography {
   }
 }
 
+/// Matches [files] to release group [group] the person chose (a folder
+/// assigned to a missing album from the discography): the best-fitting of
+/// its releases, or null if none has a track list or nothing pairs up.
+extension MatchTo on Discography {
+  Future<AlbumMatch?> matchFolderTo({
+    required List<FileFacts> files,
+    required MbArtist artist,
+    required MbReleaseGroup group,
+  }) async {
+    AlbumMatch? best;
+    var bestRank = -1.0;
+    for (final r in await releases(group.id)) {
+      if (r.tracks.isEmpty) continue;
+      final a = assignTracks(files, r.tracks);
+      if (a.pairs.isEmpty || a.rank <= bestRank) continue;
+      bestRank = a.rank;
+      best = AlbumMatch(
+          artist: artist, group: group, release: r, assignment: a,
+          confidence: a.confidence.clamp(0, 0.99).toDouble(), via: 'folder you assigned');
+    }
+    return best;
+  }
+}
+
 /// Where one loose file sits in its artist's discography: the album a track
 /// with its title and length first came out on.
 class TrackPlacement {
