@@ -14,6 +14,7 @@ import 'review_sheet.dart';
 import 'shelf.dart';
 import 'tagger.dart';
 import 'theme.dart';
+import 'tree_screen.dart';
 
 enum SwipeAction {
   save(SfSwipe.right),
@@ -70,6 +71,9 @@ class _SwipeScreenState extends State<SwipeScreen> {
     }
     if (mounted) setState(() {});
   }
+
+  void _openTree(String artist) => Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => TreeScreen.of(t, artist)));
 
   Future<void> _skipFolder() async {
     final messenger = ScaffoldMessenger.of(context);
@@ -213,6 +217,10 @@ class _SwipeScreenState extends State<SwipeScreen> {
                   if (v == 'back') t.back();
                   if (v == 'keys') _showKeys();
                   if (v == 'folder') _skipFolder();
+                  if (v == 'tree' && t.current != null) {
+                    final a = t.treeArtistFor(t.current!);
+                    if (a != null) _openTree(a);
+                  }
                 },
                 itemBuilder: (_) => [
                   if (!t.finished && t.waitingInFolder.isNotEmpty)
@@ -220,6 +228,10 @@ class _SwipeScreenState extends State<SwipeScreen> {
                         value: 'folder',
                         child: Text('Skip this folder '
                             '(${_tracks(t.waitingInFolder.length)} waiting)')),
+                  if (t.current case final c? when t.treeArtistFor(c) != null)
+                    PopupMenuItem(
+                        value: 'tree',
+                        child: Text('${t.treeArtistFor(c)}\'s discography')),
                   const PopupMenuItem(
                       value: 'back', child: Text('Bring back last skipped')),
                   const PopupMenuItem(value: 'keys', child: Text('Keyboard shortcuts')),
@@ -655,6 +667,12 @@ class _SwipeScreenState extends State<SwipeScreen> {
             ),
           ]),
         ),
+        if (m.artist != null)
+          IconButton(
+            tooltip: '${m.artist!.name}\'s discography',
+            icon: const Icon(Icons.account_tree_outlined, size: 20),
+            onPressed: () => _openTree(m.artist!.name),
+          ),
         if (n > 0)
           TextButton(onPressed: t.busy ? null : _reviewAlbum, child: Text('Review ${_tracks(n + 1)}')),
       ]);

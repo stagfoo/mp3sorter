@@ -367,11 +367,16 @@ class Discography {
     return null;
   }
 
+  /// When set, answers come from the cache only and nothing is fetched
+  /// (online lookups are off).
+  bool cacheOnly = false;
+
   /// Cached compact JSON under [key], else [load] it and cache the result.
   Future<Object?> _cached(String key, Future<Object?> Function() load) async {
     await cache.load();
     final hit = cache.get(key);
     if (hit != null) return jsonDecode(hit);
+    if (cacheOnly) return null;
     final v = await load();
     if (v != null) cache.put(key, jsonEncode(v));
     return v;
