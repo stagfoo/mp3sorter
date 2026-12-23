@@ -169,6 +169,15 @@ class AlbumMatchState {
   LookupStatus? status;
 }
 
+/// One artist on the library screen.
+class LibraryArtist {
+  LibraryArtist(this.name);
+
+  /// The commonest spelling among its tracks.
+  String name;
+  final List<String> paths = [];
+}
+
 class Tagger extends ChangeNotifier {
   Tagger({
     required this.appDir,
@@ -275,20 +284,36 @@ class Tagger extends ChangeNotifier {
       queue.where((p) => session.of(p) == TrackStatus.accepted).length;
   int get skippedCount =>
       queue.where((p) => session.of(p) == TrackStatus.skipped).length;
-  int get pendingCount => queue.where(session.isPending).length;
+  int get pendingCount => queue.where(_inQueue).length;
+
+  /// When set, the swipe queue holds only the tracks it accepts (the
+  /// leftovers the tree couldn't place); null = every pending track.
+  bool Function(String path)? only;
+
+  /// Tracks in the swipe queue, done or not: all of them, or the focus's.
+  int get queueTotal => only == null ? queue.length : queue.where(only!).length;
+
+  bool _inQueue(String p) => session.isPending(p) && (only?.call(p) ?? true);
+
+  /// Narrows (or with null, widens) the swipe queue and goes to its first
+  /// track. The swipe screen's start() shows it.
+  void focus(bool Function(String path)? keep) {
+    only = keep;
+    index = _nextPending(0) ?? queue.length;
+  }
 
   CardData card(String path) => _cards.putIfAbsent(path, () => CardData(path));
 
   int? _nextPending(int from) {
     for (var i = from; i < queue.length; i++) {
-      if (session.isPending(queue[i])) return i;
+      if (_inQueue(queue[i])) return i;
     }
     return null;
   }
 
   int? _prevPending(int before) {
     for (var i = before - 1; i >= 0; i--) {
-      if (session.isPending(queue[i])) return i;
+      if (_inQueue(queue[i])) return i;
     }
     return null;
   }
@@ -761,6 +786,145 @@ class Tagger extends ChangeNotifier {
   String? treeArtistFor(CardData c) =>
       albumOf(c.path)?.match?.artist?.name ?? c.draft.albumArtist ?? c.draft.artist;
 
+  // ---- the library: artists, their trees, the leftovers (tk-521f) -------
+
+  /// While [scanLibrary] runs: (folders read, folders in all).
+  (int, int)? scanProgress;
+
+  /// The opened folder's artists, most tracks first; null until scanned.
+  List<LibraryArtist>? artists;
+
+  /// Reads every folder's context (local tags and names, no network) and
+  /// groups the tracks by artist: album artist where the evidence has one,
+  /// else the track artist. Tracks with neither go under no artist and are
+  /// leftovers from the start.
+  Future<void> scanLibrary() async {
+    final inQueue = queue.toSet();
+    final dirs = <String>[];
+    final seen = <String>{};
+    for (final p in queue) {
+      if (seen.add(dirOf(p))) dirs.add(dirOf(p));
+    }
+    final groups = <String, LibraryArtist>{};
+    final spellings = <String, Map<String, int>>{};
+    for (var i = 0; i < dirs.length && !_disposed; i++) {
+      scanProgress = (i, dirs.length);
+      if (i % 5 == 0) notifyListeners();
+      final ctx = await _contextFor(dirs[i]);
+      for (final f in ctx.files) {
+        if (!inQueue.contains(f.path)) continue;
+        final name = artistOf(f.path);
+        if (name == null) continue;
+        final key = normaliseName(name);
+        groups.putIfAbsent(key, () => LibraryArtist(name)).paths.add(f.path);
+        spellings.putIfAbsent(key, () => {}).update(name, (v) => v + 1, ifAbsent: () => 1);
+      }
+    }
+    for (final MapEntry(key: k, value: a) in groups.entries) {
+      final votes = spellings[k]!.entries.toList()..sort((x, y) => y.value.compareTo(x.value));
+      a.name = votes.first.key;
+    }
+    artists = groups.values.toList()..sort((a, b) => b.paths.length.compareTo(a.paths.length));
+    scanProgress = null;
+    if (!_disposed) notifyListeners();
+  }
+
+  /// The artist a track files under on the library screen.
+  String? artistOf(String path) {
+    final b = _contexts[dirOf(path)]?.beliefsFor(path);
+    if (b == null) return null;
+    final v = b.best(Field.albumArtist)?.value ?? b.best(Field.artist)?.value;
+    return v is String && v.trim().isNotEmpty ? v : null;
+  }
+
+  /// On the tree with confidence: on a track of an album match that is sure
+  /// enough to fill fields, or placed on its original album as a loose file.
+  bool isPlaced(String path) {
+    final m = albumOf(path)?.match;
+    if (m != null && m.confidence >= settings.autofillThreshold && m.assignment.pairs.containsKey(path)) {
+      return true;
+    }
+    final pl = _placed[path];
+    return pl != null && 0.8 * pl.score.score >= settings.autofillThreshold;
+  }
+
+  /// Pending tracks the tree hasn't placed: what the swipe is for.
+  List<String> get leftovers => [
+        for (final p in queue)
+          if (session.isPending(p) && !isPlaced(p)) p
+      ];
+
+  /// The matched albums whose release group is [groupId], each with its
+  /// tracks still waiting.
+  List<AlbumMatchState> albumsForGroup(String groupId) => [
+        for (final a in _albums.values)
+          if (a.match != null &&
+              (a.match!.group?.id ?? a.match!.release.releaseGroupId) == groupId &&
+              a.paths.any(session.isPending))
+            a
+      ];
+
+  /// What confirming [a] would write: every waiting track of the album gets
+  /// the evidence's suggestions (the match included) on its empty fields, or
+  /// on every field with [replaceDifferent]; the album fields are made the
+  /// same across the album. Nothing is written here.
+  Future<List<BatchChange>> planAlbum(AlbumMatchState a, {bool replaceDifferent = false}) async {
+    final m = a.match;
+    if (m == null) return const [];
+    final targets = [for (final p in a.paths) if (session.isPending(p)) p];
+    if (targets.isEmpty) return const [];
+    final unread = [for (final p in targets) if (!card(p).loaded) p];
+    if (unread.isNotEmpty) {
+      for (final i in await _readTracks(unread)) {
+        card(i.path).info = i;
+      }
+    }
+    final ctx = await _contextFor(dirOf(targets.first));
+    final now = <String, TagSet>{};
+    final own = <String, TagSet>{};
+    for (final p in targets) {
+      now[p] = card(p).info!.tags;
+      own[p] = ctx.beliefsFor(p, extra: m.evidenceFor(p)).asTags(minimum: settings.autofillThreshold);
+    }
+    final first = own[targets.first]!;
+    final shared = first.albumFields();
+    return planBatch(
+      shared: shared,
+      current: now,
+      own: {for (final e in own.entries) e.key: TagSet(artist: e.value.artist, title: e.value.title, trackNumber: e.value.trackNumber)},
+      replaceDifferent: replaceDifferent,
+      artist: shared.albumArtist ?? first.artist,
+    );
+  }
+
+  /// Writes an approved [plan] as one undoable group. Tracks with nothing to
+  /// change are marked done. Returns (written, failed).
+  Future<(int, int)> confirmAlbum(List<BatchChange> plan) async {
+    if (busy || plan.isEmpty) return (0, 0);
+    busy = true;
+    final group = journal.newId();
+    var written = 0, failed = 0, done = 0;
+    batchProgress = (0, plan.length);
+    notifyListeners();
+    for (final ch in plan) {
+      if (ch.isNoop) {
+        session.set(ch.path, TrackStatus.accepted);
+      } else {
+        final ok = await _write(ch.path, ch.after, null, group: group, quiet: true, saveIndex: (done + 1) % 10 == 0);
+        ok ? written++ : failed++;
+      }
+      done++;
+      batchProgress = (done, plan.length);
+      notifyListeners();
+    }
+    await journal.save();
+    await session.save();
+    batchProgress = null;
+    busy = false;
+    notifyListeners();
+    return (written, failed);
+  }
+
   /// Tries the discography again (after being offline).
   Future<void> retryAlbum() async {
     final path = currentPath;
@@ -1192,7 +1356,9 @@ class Tagger extends ChangeNotifier {
 
   /// Undoes the last save (or the whole last batch), and brings its first
   /// track back as the current card.
-  Future<void> undo() async {
+  /// [show]: go back to the undone card (the swipe screen); off for the
+  /// library and tree screens, which only need the files put back.
+  Future<void> undo({bool show = true}) async {
     final group = journal.lastGroup();
     if (group.isEmpty || busy) return;
     busy = true;
@@ -1225,7 +1391,11 @@ class Tagger extends ChangeNotifier {
         : '$failed could not be undone — the file changed since?';
     final i = first == null ? -1 : queue.indexOf(first);
     if (i >= 0) index = i;
-    await _show();
+    if (show) {
+      await _show();
+    } else {
+      notifyListeners();
+    }
   }
 
   /// Brings back the last skipped track before the current one.

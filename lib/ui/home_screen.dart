@@ -8,7 +8,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../core/store.dart';
 import 'settings_screen.dart';
 import 'shelf.dart';
-import 'swipe_screen.dart';
+import 'library_screen.dart';
 import 'tagger.dart';
 import 'theme.dart';
 
@@ -134,7 +134,7 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
       await Navigator.of(context).push(MaterialPageRoute<void>(
-        builder: (_) => SwipeScreen(tagger: tagger),
+        builder: (_) => LibraryScreen(tagger: tagger),
       ));
       tagger.dispose();
     } finally {
@@ -205,7 +205,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         const Text(
-                          'Swipe through a folder and fix its tags.',
+                          'Open a folder: see each artist\'s discography, '
+                          'confirm whole albums, and swipe what\'s left.',
                           style: TextStyle(
                               fontSize: 20, fontWeight: FontWeight.w600),
                         ),
