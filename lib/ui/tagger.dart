@@ -20,6 +20,7 @@ import '../core/chromaprint.dart';
 import '../core/context.dart';
 import '../core/discogs.dart';
 import '../core/discography.dart';
+import '../core/discography_tree.dart';
 import '../core/evidence.dart';
 import '../core/folder_loader.dart';
 import '../core/fuzzy.dart';
@@ -645,6 +646,33 @@ class Tagger extends ChangeNotifier {
     }
     if (!_disposed) notifyListeners();
   }
+
+  /// [artistName]'s discography as a tree, with every album matched so far
+  /// hung on its node. From the cache when lookups are off (null if it was
+  /// never fetched); fetched and cached when they are on.
+  Future<DiscographyTree?> treeFor(String artistName) async {
+    _disco.cacheOnly = !settings.onlineLookups;
+    try {
+      final artist = await _disco.artist(artistName);
+      if (artist == null) return null;
+      final tree = DiscographyTree(artist, await _disco.groups(artist.id));
+      for (final a in _albums.values) {
+        final m = a.match;
+        if (m == null) continue;
+        if (m.artist != null && m.artist!.id != artist.id) continue;
+        final dir = dirOf(a.paths.first);
+        tree.place(dir == root ? splitPath(root).$2 : dir.substring(root.length + 1), m);
+      }
+      unawaited(_disco.cache.save());
+      return tree;
+    } finally {
+      _disco.cacheOnly = false;
+    }
+  }
+
+  /// The artist a card's tree is for: its album match's, else its draft's.
+  String? treeArtistFor(CardData c) =>
+      albumOf(c.path)?.match?.artist?.name ?? c.draft.albumArtist ?? c.draft.artist;
 
   /// Tries the discography again (after being offline).
   Future<void> retryAlbum() async {

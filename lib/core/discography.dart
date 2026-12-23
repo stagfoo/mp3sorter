@@ -367,11 +367,16 @@ class Discography {
     return null;
   }
 
+  /// When set, answers come from the cache only and nothing is fetched
+  /// (online lookups are off).
+  bool cacheOnly = false;
+
   /// Cached compact JSON under [key], else [load] it and cache the result.
   Future<Object?> _cached(String key, Future<Object?> Function() load) async {
     await cache.load();
     final hit = cache.get(key);
     if (hit != null) return jsonDecode(hit);
+    if (cacheOnly) return null;
     final v = await load();
     if (v != null) cache.put(key, jsonEncode(v));
     return v;
@@ -450,13 +455,18 @@ class Discography {
     if (artist == null) return null;
     final ranked = rankGroups(await groups(artist.id), albumName, year: year);
     AlbumMatch? best;
+    var bestRank = -1.0;
     for (final (g, titleSim) in ranked.take(3)) {
+      final title = 0.6 + 0.4 * titleSim.clamp(0, 1);
       for (final r in await releases(g.id)) {
         if (r.tracks.isEmpty) continue;
         final a = assignTracks(files, r.tracks);
-        final conf = (a.confidence * (0.6 + 0.4 * titleSim.clamp(0, 1))).clamp(0, 0.99).toDouble();
-        if (best == null || conf > best.confidence) {
-          best = AlbumMatch(artist: artist, group: g, release: r, assignment: a, confidence: conf);
+        final rank = a.rank * title;
+        if (rank > bestRank) {
+          bestRank = rank;
+          best = AlbumMatch(
+              artist: artist, group: g, release: r, assignment: a,
+              confidence: (a.confidence * title).clamp(0, 0.99).toDouble());
         }
       }
       // A near-perfect match on the best-titled group needs no more fetches.

@@ -197,12 +197,16 @@ class DiscogsLookup {
     // Same year first: reissues often add bonus tracks.
     hits.sort((a, b) => ((a.year == year) ? 0 : 1).compareTo((b.year == year) ? 0 : 1));
     AlbumMatch? best;
+    var bestRank = -1.0;
     for (final h in hits.take(3)) {
       final r = await release(h.id);
       if (r == null || r.tracks.isEmpty) continue;
       final a = assignTracks(files, r.tracks);
-      final conf = (a.confidence * (0.6 + 0.4 * nameSimilarity(r.title, albumName))).clamp(0, 0.99).toDouble();
-      if (best == null || conf > best.confidence) {
+      final title = 0.6 + 0.4 * nameSimilarity(r.title, albumName);
+      final conf = (a.confidence * title).clamp(0, 0.99).toDouble();
+      final rank = a.rank * title;
+      if (best == null || rank > bestRank) {
+        bestRank = rank;
         best = AlbumMatch(
             release: r, assignment: a, confidence: conf, via: 'Discogs', source: EvidenceSource.discogs);
       }
