@@ -104,6 +104,15 @@ void main() {
           print('  ✗ $rel (asked "$album"): ${m == null ? 'no candidate' : 'best ${m.release.title} (${m.release.tracks.length} tracks) only ${(m.confidence * 100).round()}%, ${m.assignment.pairs.length}/${infos.length} files placed'}');
           continue;
         }
+        final left = [for (final f in ctx.files) if (!m.assignment.pairs.containsKey(f.path)) f];
+        if (left.isNotEmpty) {
+          final placed = await placeLooseFiles(disco, left, name);
+          tracksMapped += placed.length;
+          print('    loose: ${placed.length}/${left.length} leftover files placed on their own album');
+          for (final p in placed.entries) {
+            print('      ${p.key.split('/').last} → ${p.value.note} (${(p.value.score.score * 100).round()}%)');
+          }
+        }
         final node = tree.place(rel, m);
         if (node != null) foldersPlaced++;
         tracksMapped += m.assignment.pairs.length;

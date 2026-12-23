@@ -624,7 +624,28 @@ class _SwipeScreenState extends State<SwipeScreen> {
     final a = t.albumOf(c.path);
     final n = t.batchIndexes.length;
     Widget? body;
-    if (a == null) {
+    final placed = t.placementOf(c.path);
+    if (a?.match == null && placed != null) {
+      body = Row(children: [
+        Icon(Icons.album_outlined, size: 20, color: confidenceColour(0.8 * placed.score.score)),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('From ${placed.group.title}${placed.group.year == null ? '' : ' (${placed.group.year})'}',
+                maxLines: 1, overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w700)),
+            Text('Track ${placed.track.position} in ${placed.artist.name}\'s discography · '
+                'matched by title${placed.score.secondsOff == null ? '' : ' and length'}',
+                style: const TextStyle(color: Palette.textDim, fontSize: 12)),
+          ]),
+        ),
+        IconButton(
+          tooltip: '${placed.artist.name}\'s discography',
+          icon: const Icon(Icons.account_tree_outlined, size: 20),
+          onPressed: () => _openTree(placed.artist.name),
+        ),
+      ]);
+    } else if (a == null) {
       if (!t.settings.onlineLookups) {
         body = Row(children: [
           const Icon(Icons.cloud_off_outlined, size: 18, color: Palette.textDim),

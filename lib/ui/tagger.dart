@@ -15,6 +15,7 @@ import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../core/acoustid.dart';
+import '../core/assign.dart';
 import '../core/batch.dart';
 import '../core/chromaprint.dart';
 import '../core/context.dart';
@@ -480,7 +481,7 @@ class Tagger extends ChangeNotifier {
     final album = albumOf(c.path)?.match;
     final b = ctx.beliefsFor(
       c.path,
-      extra: [...?album?.evidenceFor(c.path), ...c.acoustic],
+      extra: [...?album?.evidenceFor(c.path), ...?_placed[c.path]?.evidence(), ...c.acoustic],
     );
     c.beliefs = b;
     final tags = info.tags.normalised();
@@ -557,7 +558,11 @@ class Tagger extends ChangeNotifier {
     if (!settings.onlineLookups) return;
     final mates = [path, ...ctx.albumMates(path)];
     final isAlbum = ctx.role == FolderRole.album;
-    if (!isAlbum && mates.length < 2) return;
+    if (!isAlbum && mates.length < 2) {
+      // A loose file: no album to match, but its song is on some album.
+      await _placeLoose(ctx, [path]);
+      return;
+    }
     final key = ([...mates]..sort()).first;
     final state = _albums.putIfAbsent(key, () => AlbumMatchState(mates));
     if (state.running || state.match != null || state.status != null) return;
@@ -645,6 +650,60 @@ class Tagger extends ChangeNotifier {
       cardEpoch++;
     }
     if (!_disposed) notifyListeners();
+    // Outside an album folder, the files the match left over (or all of
+    // them, with no match) may each be from a different album: place them
+    // one by one. In an album folder they belong together, so they don't.
+    if (!isAlbum) {
+      final left = [
+        for (final p in mates)
+          if (state.match?.assignment.pairs.containsKey(p) != true) p
+      ];
+      if (left.isNotEmpty) await _placeLoose(ctx, left);
+    }
+  }
+
+  /// Loose files placed on their artist's albums: path → where.
+  final Map<String, TrackPlacement> _placed = {};
+  final Set<String> _placing = {};
+
+  /// Where [path] was placed in its artist's discography, if anywhere.
+  TrackPlacement? placementOf(String path) => _placed[path];
+
+  /// Places [paths] on their artists' studio albums and EPs, by title and
+  /// length (see [placeLooseFiles]). Only files whose own tags name no
+  /// album: one tagged "Greatest Hits" is left as it is.
+  Future<void> _placeLoose(FolderContext ctx, List<String> paths) async {
+    if (!settings.onlineLookups) return;
+    final byArtist = <String, List<FileFacts>>{};
+    for (final p in paths) {
+      if (_placed.containsKey(p) || !_placing.add(p)) continue;
+      final ev = ctx.evidence[p] ?? const <Evidence>[];
+      if (ev.any((e) => e.field == Field.album && e.source == EvidenceSource.currentTag)) continue;
+      final b = ctx.beliefsFor(p);
+      final a = b.best(Field.artist) ?? b.best(Field.albumArtist);
+      if (a == null || a.probability < settings.autofillThreshold) continue;
+      final facts = ctx.files.where((f) => f.path == p).firstOrNull;
+      if (facts == null) continue;
+      byArtist.putIfAbsent(a.value as String, () => []).add(facts);
+    }
+    var any = false;
+    for (final MapEntry(key: artist, value: files) in byArtist.entries) {
+      if (!settings.onlineLookups || _disposed) break;
+      final got = await placeLooseFiles(_disco, files, artist);
+      _placed.addAll(got);
+      any |= got.isNotEmpty;
+    }
+    unawaited(_disco.cache.save());
+    // Not placed (offline, busy, no fit): free to be tried again later; a
+    // second try costs nothing for what the cache already holds.
+    _placing.removeWhere((p) => paths.contains(p) && !_placed.containsKey(p));
+    if (!any || _disposed) return;
+    for (final p in paths) {
+      final c = _cards[p];
+      if (c != null && c.loaded && _placed.containsKey(p)) _applyBeliefs(c, ctx);
+    }
+    cardEpoch++;
+    notifyListeners();
   }
 
   /// [artistName]'s discography as a tree, with every album matched so far
@@ -662,6 +721,10 @@ class Tagger extends ChangeNotifier {
         if (m.artist != null && m.artist!.id != artist.id) continue;
         final dir = dirOf(a.paths.first);
         tree.place(dir == root ? splitPath(root).$2 : dir.substring(root.length + 1), m);
+      }
+      for (final MapEntry(key: path, value: p) in _placed.entries) {
+        if (p.artist.id != artist.id) continue;
+        tree.nodeFor(p.group.id)?.folders[path.substring(root.length + 1)] = 0.8 * p.score.score;
       }
       unawaited(_disco.cache.save());
       return tree;

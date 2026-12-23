@@ -475,3 +475,98 @@ class Discography {
     return best;
   }
 }
+
+/// Where one loose file sits in its artist's discography: the album a track
+/// with its title and length first came out on.
+class TrackPlacement {
+  const TrackPlacement({
+    required this.artist,
+    required this.group,
+    required this.release,
+    required this.track,
+    required this.score,
+  });
+  final MbArtist artist;
+  final MbReleaseGroup group;
+  final MbRelease release;
+  final ReleaseTrack track;
+  final PairScore score;
+
+  /// "Leave a Whisper (2003), track 4, by title and length"
+  String get note => '${group.title}${group.year == null ? '' : ' (${group.year})'}, '
+      'track ${track.position}, by title${score.secondsOff == null ? '' : ' and length'}';
+
+  List<Evidence> evidence() {
+    // Placing one file is weaker than matching a whole folder's tracklist:
+    // scaled below the discography's own reliability.
+    final s = 0.8 * score.score;
+    return [
+      Evidence(Field.album, group.title, EvidenceSource.discography, strength: s, note: note),
+      Evidence(Field.albumArtist, release.artist ?? artist.name, EvidenceSource.discography,
+          strength: s, note: note),
+      Evidence(Field.trackNumber, track.position, EvidenceSource.discography, strength: s, note: note),
+      Evidence(Field.title, track.title, EvidenceSource.discography, strength: s, note: note),
+      if (group.year != null)
+        Evidence(Field.year, group.year!, EvidenceSource.discography, strength: s, note: note),
+    ];
+  }
+}
+
+/// The order a song's albums are preferred in: its studio album over an EP
+/// over a compilation it was collected on later.
+int _branchRank(MbReleaseGroup g) {
+  if (g.secondary.isNotEmpty) return 3;
+  return switch (g.type?.toLowerCase()) { 'album' => 0, 'ep' => 1, _ => 2 };
+}
+
+/// Places loose files (no album folder, or left over by a folder's match) on
+/// their artist's studio albums and EPs by title and length. A file's track
+/// number is ignored: from a compilation or a playlist it says nothing about
+/// the original album. A song on several albums goes to the studio album,
+/// then the earliest. Returns path → placement for files that fit a track
+/// well (title nearly the same, length within a few seconds when known).
+Future<Map<String, TrackPlacement>> placeLooseFiles(
+  Discography d,
+  List<FileFacts> files,
+  String artistName,
+) async {
+  final out = <String, TrackPlacement>{};
+  final todo = [for (final f in files) if (f.title != null && f.title!.isNotEmpty) f];
+  if (todo.isEmpty) return out;
+  final artist = await d.artist(artistName);
+  if (artist == null) return out;
+  final groups = [
+    for (final g in await d.groups(artist.id))
+      // Undated "albums" are mostly bootlegs filed without a live tag.
+      if (_branchRank(g) <= 1 && g.year != null) g
+  ]..sort((a, b) {
+      final r = _branchRank(a).compareTo(_branchRank(b));
+      return r != 0 ? r : (a.year ?? 9999).compareTo(b.year ?? 9999);
+    });
+  for (final g in groups) {
+    final rs = await d.releases(g.id);
+    final r = rs.where((r) => r.tracks.isNotEmpty).firstOrNull;
+    if (r == null) continue;
+    for (final f in todo) {
+      final bare = FileFacts(path: f.path, title: f.title, seconds: f.seconds);
+      for (final t in r.tracks) {
+        var s = scorePair(bare, t);
+        if ((s.titleSim ?? 0) < 0.9) continue;
+        if (s.secondsOff != null && s.secondsOff! > 6) continue;
+        if (f.seconds != null && t.seconds == null) {
+          // A tracklist without lengths can't confirm this file's: a title
+          // alone fits a live take or a bootleg just as well.
+          s = PairScore(0.75 * s.score, titleSim: s.titleSim);
+        }
+        final have = out[f.path];
+        // Groups come in preference order, so a later one wins only by
+        // fitting clearly better (a live take with the same title won't).
+        if (have == null || s.score > have.score.score + 0.1) {
+          out[f.path] = TrackPlacement(artist: artist, group: g, release: r, track: t, score: s);
+        }
+      }
+    }
+    if (out.length == todo.length && out.values.every((p) => p.score.score > 0.95)) break;
+  }
+  return out;
+}
