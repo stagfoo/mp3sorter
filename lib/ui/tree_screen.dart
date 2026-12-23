@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:stagfoo_design/stagfoo_design.dart';
 
@@ -19,6 +21,7 @@ class TreeScreen extends StatefulWidget {
     required this.load,
     required this.online,
     required this.goOnline,
+    this.refine,
   });
 
   /// From a [Tagger]: its tree for [artist], online state and switch.
@@ -27,6 +30,7 @@ class TreeScreen extends StatefulWidget {
         load: () => t.treeFor(artist),
         online: () => t.settings.onlineLookups,
         goOnline: () => t.setOnline(true),
+        refine: t.fillAlbumSingles,
       );
 
   final String artist;
@@ -34,18 +38,45 @@ class TreeScreen extends StatefulWidget {
   final bool Function() online;
   final Future<void> Function() goOnline;
 
+  /// Fills in what the first load left out (album tracklists, to tell
+  /// album singles apart); true if the tree changed.
+  final Future<bool> Function(DiscographyTree)? refine;
+
   @override
   State<TreeScreen> createState() => _TreeScreenState();
 }
 
 class _TreeScreenState extends State<TreeScreen> {
-  late Future<DiscographyTree?> _tree = widget.load();
+  late Future<DiscographyTree?> _tree = _load();
 
   /// Branches shown; studio albums and EPs to start, as the trunk most
   /// people mean by "discography". Singles and live releases run to dozens.
   final Set<Branch> _shown = {Branch.studio, Branch.ep};
 
-  void _reload() => setState(() => _tree = widget.load());
+  /// Singles that are also on an album are hidden unless asked for.
+  bool _albumSingles = false;
+
+  /// Releases not in the collection, shown grey; can be folded away.
+  bool _missing = true;
+
+  Future<DiscographyTree?> _load() async {
+    final tree = await widget.load();
+    final refine = widget.refine;
+    if (tree != null && refine != null) {
+      unawaited(refine(tree).then((changed) {
+        if (changed && mounted) setState(() {});
+      }));
+    }
+    return tree;
+  }
+
+  void _reload() => setState(() => _tree = _load());
+
+  /// On a branch at all: singles that an album covers only when asked for
+  /// (or when they're in the collection).
+  bool _onBranch(TreeNode n) => n.branch != Branch.single || _albumSingles || !n.albumSingle || n.owned;
+
+  bool _visible(TreeNode n) => _shown.contains(n.branch) && _onBranch(n) && (_missing || n.owned);
 
   @override
   Widget build(BuildContext context) {
@@ -59,7 +90,7 @@ class _TreeScreenState extends State<TreeScreen> {
               return const CritterLoading(message: 'Reading the discography…');
             }
             final tree = snap.data;
-            if (tree == null) return _missing();
+            if (tree == null) return _notFound();
             return _body(tree);
           },
         ),
@@ -67,7 +98,7 @@ class _TreeScreenState extends State<TreeScreen> {
     );
   }
 
-  Widget _missing() {
+  Widget _notFound() {
     final online = widget.online();
     return Center(
       child: CritterState(
@@ -96,16 +127,23 @@ class _TreeScreenState extends State<TreeScreen> {
   }
 
   Widget _body(DiscographyTree tree) {
-    final cov = tree.coverage();
+    final cov = <Branch, (int, int)>{};
+    for (final n in tree.nodes.where(_onBranch)) {
+      final (o, a) = cov[n.branch] ?? (0, 0);
+      cov[n.branch] = (o + (n.owned ? 1 : 0), a + 1);
+    }
     final years = tree.timeline.entries
         .map((e) => MapEntry(e.key, {
               for (final b in e.value.entries)
-                if (_shown.contains(b.key)) b.key: b.value
+                if (b.value.where(_visible).toList() case final ns when ns.isNotEmpty) b.key: ns
             }))
         .where((e) => e.value.isNotEmpty)
         .toList();
-    final shown = tree.nodes.where((n) => _shown.contains(n.branch));
+    final shown = tree.nodes.where((n) => _shown.contains(n.branch) && _onBranch(n));
     final owned = shown.where((n) => n.owned).length;
+    final missing = shown.length - owned;
+    final hiddenSingles =
+        tree.nodes.where((n) => n.branch == Branch.single && n.albumSingle && !n.owned).length;
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
       children: [
@@ -131,6 +169,32 @@ class _TreeScreenState extends State<TreeScreen> {
                 ),
           ],
         ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          alignment: WrapAlignment.center,
+          children: [
+            if (missing > 0)
+              FilterChip(
+                label: Text('Missing $missing'),
+                selected: _missing,
+                onSelected: (v) => setState(() => _missing = v),
+              ),
+            if (_shown.contains(Branch.single) && hiddenSingles > 0)
+              FilterChip(
+                label: Text('Singles from albums $hiddenSingles'),
+                selected: _albumSingles,
+                onSelected: (v) => setState(() => _albumSingles = v),
+              ),
+          ],
+        ),
+        if (!_missing && owned == 0)
+          const Padding(
+            padding: EdgeInsets.only(top: 24),
+            child: Text('Nothing here is in your collection yet.',
+                textAlign: TextAlign.center, style: TextStyle(color: Palette.textDim, fontSize: 13)),
+          ),
         const SizedBox(height: 16),
         for (final (i, MapEntry(key: year, value: branches)) in years.indexed)
           _year(year, branches, last: i == years.length - 1),
@@ -224,6 +288,13 @@ class _TreeScreenState extends State<TreeScreen> {
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(color: Palette.textDim, fontSize: 12),
               ),
+              if (n.editions.values.toSet() case final eds when eds.isNotEmpty)
+                Text(
+                  'Edition: ${eds.join(', ')}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Palette.textDim, fontSize: 12),
+                ),
             ],
           ),
         ),

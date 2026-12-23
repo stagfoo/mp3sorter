@@ -726,11 +726,35 @@ class Tagger extends ChangeNotifier {
         if (p.artist.id != artist.id) continue;
         tree.nodeFor(p.group.id)?.folders[path.substring(root.length + 1)] = 0.8 * p.score.score;
       }
+      _disco.cacheOnly = true;
+      tree.markAlbumSingles(await _albumTracks(tree));
       unawaited(_disco.cache.save());
       return tree;
     } finally {
       _disco.cacheOnly = false;
     }
+  }
+
+  /// Track titles of the tree's studio albums and EPs, from whatever the
+  /// lookup can reach (only the cache while [Discography.cacheOnly]).
+  Future<Map<String, List<String>>> _albumTracks(DiscographyTree tree) async {
+    final out = <String, List<String>>{};
+    for (final n in tree.nodes) {
+      if (n.branch != Branch.studio && n.branch != Branch.ep) continue;
+      final r = (await _disco.releases(n.group.id)).where((r) => r.tracks.isNotEmpty).firstOrNull;
+      if (r != null) out[n.group.id] = [for (final t in r.tracks) t.title];
+    }
+    return out;
+  }
+
+  /// Fetches the tracklists [treeFor] didn't have cached, when online, and
+  /// marks the tree's singles again. True if anything changed.
+  Future<bool> fillAlbumSingles(DiscographyTree tree) async {
+    if (!settings.onlineLookups) return false;
+    final before = [for (final n in tree.nodes) n.albumSingle];
+    tree.markAlbumSingles(await _albumTracks(tree));
+    unawaited(_disco.cache.save());
+    return [for (final n in tree.nodes) n.albumSingle].join() != before.join();
   }
 
   /// The artist a card's tree is for: its album match's, else its draft's.

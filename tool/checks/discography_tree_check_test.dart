@@ -119,6 +119,19 @@ void main() {
         print('  ${node == null ? '?' : '✓'} $rel → ${node?.path ?? m.release.title} · '
             '${(m.confidence * 100).round()}% · ${m.assignment.pairs.length}/${infos.length} files on tracks');
       }
+      final albumTracks = <String, List<String>>{};
+      for (final n in tree.nodes) {
+        if (n.branch != Branch.studio && n.branch != Branch.ep) continue;
+        final r = (await disco.releases(n.group.id)).where((r) => r.tracks.isNotEmpty).firstOrNull;
+        if (r != null) albumTracks[n.group.id] = [for (final t in r.tracks) t.title];
+      }
+      tree.markAlbumSingles(albumTracks);
+      final singles = [for (final n in tree.nodes) if (n.branch == Branch.single) n];
+      final solo = [for (final n in singles) if (!n.albumSingle) n.group.title];
+      print('  singles: ${singles.length}, from albums ${singles.length - solo.length}, non-album ${solo.length}: ${solo.take(12).join(' | ')}');
+      for (final n in tree.nodes) {
+        if (n.editions.isNotEmpty) print('  edition: ${n.group.title} ← ${n.editions}');
+      }
       final cov = tree.coverage();
       print('  coverage: ${[for (final b in Branch.values) if (cov[b] case (final o, final a)) '${b.label} $o/$a'].join(', ')}');
       final studio = [for (final n in tree.nodes) if (n.branch == Branch.studio) '${n.group.year ?? '?'} ${n.group.title}${n.owned ? ' ●' : ''}'];
