@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 // MP3 Sorter's icons, from its pinned critter (stagfoo-design tokens.json
-// mascots.mp3sorter, seed 981744), happy, on the night surface #1E1E2A.
+// mascots.mp3sorter, seed 981744), on the night surface #1E1E2A.
+// Since 27 Dec 2026 (tk-c848) the master is the shelf-wide sitting pose Al chose
+// ("default sitting-down thinking pose for all shelf mascots"), made in
+// stagfoo-design by `BG=#1E1E2A node tool/shelf-icons.mjs mp3sorter` and copied
+// to assets/icon/mp3sorter-icon-1024.png; rerun this with --from-png to cut the sizes.
 // The critter is the 3D one (stagfoo-design web/critter3d.js critterPNG, at
 // the commit pubspec.yaml pins), rendered in headless Chrome: Al's rule is
 // that product critters are always the 3D version (tk-ab66, 23 Dec).
