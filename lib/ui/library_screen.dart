@@ -126,7 +126,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   Widget _scanning() {
     final p = t.scanProgress;
     return CritterLoading(
-      message: p == null ? null : 'Reading folder ${p.$1 + 1} of ${p.$2}',
+      message: p == null ? null : 'Reading folder ${p.$1} of ${p.$2}',
     );
   }
 
@@ -136,9 +136,18 @@ class _LibraryScreenState extends State<LibraryScreen> {
     final placed = pending - left.length;
     final prep = t.prepProgress;
     final progress = t.batchProgress;
+    final scan = t.scanProgress;
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
       children: [
+        // Artists show as the scan finds them (tk-328d); the scan carries on here.
+        if (scan != null) ...[
+          Text('Still reading folders: ${scan.$1} of ${scan.$2}. Artists appear as they\'re found.',
+              style: const TextStyle(color: Palette.textDim, fontSize: 13)),
+          const SizedBox(height: 6),
+          LinearProgressIndicator(value: scan.$2 == 0 ? null : scan.$1 / scan.$2),
+          const SizedBox(height: 12),
+        ],
         Glass(
           padding: const EdgeInsets.all(16),
           child: Column(

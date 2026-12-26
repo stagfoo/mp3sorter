@@ -31,6 +31,7 @@ import '../core/guess.dart';
 import '../core/lastfm.dart';
 import '../core/library.dart';
 import '../core/musicbrainz.dart';
+import '../core/scan_cache.dart';
 import '../core/net.dart';
 import '../core/store.dart';
 import '../core/tag_io.dart';
@@ -499,16 +500,16 @@ class Tagger extends ChangeNotifier {
 
   bool _isCurrent(String path) => currentPath == path;
 
-  Future<FolderContext> _contextFor(String dir) async {
+  Future<FolderContext> _contextFor(String dir, {List<String>? paths}) async {
     final have = _contexts[dir];
     if (have != null) return have;
     final job = _contextJobs.putIfAbsent(dir, () {
-      final paths = [
+      paths ??= [
         for (final p in queue)
           if (dirOf(p) == dir) p,
       ];
       return _loadContext(
-        FolderJob(root: _inRoot(dir) ? root : dirOf(dir), dir: dir, paths: paths, audioDirs: audioDirs),
+        FolderJob(root: _inRoot(dir) ? root : dirOf(dir), dir: dir, paths: paths!, audioDirs: audioDirs),
       );
     });
     final ctx = await job;
@@ -808,43 +809,103 @@ class Tagger extends ChangeNotifier {
   /// The opened folder's artists, most tracks first; null until scanned.
   List<LibraryArtist>? artists;
 
-  /// Reads every folder's context (local tags and names, no network) and
-  /// groups the tracks by artist: album artist where the evidence has one,
+  /// Folders read at once while scanning (each in its own isolate).
+  static const int scanParallel = 4;
+
+  /// Groups the tracks by artist: album artist where the evidence has one,
   /// else the track artist. Tracks with neither go under no artist and are
   /// leftovers from the start.
+  ///
+  /// Fast on a big library (tk-328d, Al: 291 of 653 folders in over an hour):
+  /// folders unchanged since the last scan come from [ScanCache] without
+  /// being read; the rest are read [scanParallel] at a time (local tags and
+  /// names, no network); and [artists] fills in as folders finish, so the
+  /// library can be sorted while the scan carries on.
   Future<void> scanLibrary() async {
     final inQueue = queue.toSet();
-    final dirs = <String>[];
-    final seen = <String>{};
+    final byDir = <String, List<String>>{};
     for (final p in queue) {
-      if (seen.add(dirOf(p))) dirs.add(dirOf(p));
+      byDir.putIfAbsent(dirOf(p), () => []).add(p);
     }
+    final dirs = byDir.keys.toList();
     final groups = <String, LibraryArtist>{};
     final spellings = <String, Map<String, int>>{};
-    for (var i = 0; i < dirs.length && !_disposed; i++) {
-      scanProgress = (i, dirs.length);
-      if (i % 5 == 0) notifyListeners();
-      final ctx = await _contextFor(dirs[i]);
-      for (final f in ctx.files) {
-        if (!inQueue.contains(f.path)) continue;
-        final name = artistOf(f.path);
-        if (name == null) continue;
-        final key = normaliseName(name);
-        groups.putIfAbsent(key, () => LibraryArtist(name)).paths.add(f.path);
-        spellings.putIfAbsent(key, () => {}).update(name, (v) => v + 1, ifAbsent: () => 1);
+    void add(String path, String name) {
+      final key = normaliseName(name);
+      groups.putIfAbsent(key, () => LibraryArtist(name)).paths.add(path);
+      spellings.putIfAbsent(key, () => {}).update(name, (v) => v + 1, ifAbsent: () => 1);
+    }
+
+    void publish() {
+      for (final MapEntry(key: k, value: a) in groups.entries) {
+        final votes = spellings[k]!.entries.toList()..sort((x, y) => y.value.compareTo(x.value));
+        a.name = votes.first.key;
+      }
+      for (final name in settings.addedArtists[root] ?? const <String>[]) {
+        groups.putIfAbsent(normaliseName(name), () => LibraryArtist(name)..added = true);
+      }
+      artists = groups.values.toList()..sort((a, b) => b.paths.length.compareTo(a.paths.length));
+      if (!_disposed) notifyListeners();
+    }
+
+    scanProgress = (0, dirs.length);
+    notifyListeners();
+    final cache = await ScanCache.load(appDir, root);
+    // what's in each folder, cheaply (names, sizes, dates), in the background
+    final sigs = <String, String?>{};
+    const chunk = 64;
+    for (var i = 0; i < dirs.length && !_disposed; i += chunk) {
+      final part = dirs.sublist(i, i + chunk > dirs.length ? dirs.length : i + chunk);
+      sigs.addAll(await Isolate.run(() => folderSignatures(part)));
+    }
+    var done = 0;
+    final todo = <String>[];
+    for (final d in dirs) {
+      final hit = cache.lookup(d, sigs[d]);
+      if (hit == null) {
+        todo.add(d);
+        continue;
+      }
+      for (final MapEntry(key: path, value: name) in hit.entries) {
+        if (inQueue.contains(path)) add(path, name);
+      }
+      done++;
+    }
+    scanProgress = (done, dirs.length);
+    if (done > 0) publish();
+
+    var next = 0, sincePublish = 0;
+    Future<void> worker() async {
+      while (!_disposed && next < todo.length) {
+        final d = todo[next++];
+        final ctx = await _contextFor(d, paths: byDir[d]);
+        final found = <String, String>{};
+        for (final f in ctx.files) {
+          if (!inQueue.contains(f.path)) continue;
+          final name = artistOf(f.path);
+          if (name == null) continue;
+          found[f.path] = name;
+          add(f.path, name);
+        }
+        cache.put(d, sigs[d], found);
+        done++;
+        scanProgress = (done, dirs.length);
+        if (++sincePublish >= 8) {
+          sincePublish = 0;
+          publish();
+          unawaited(cache.save(root)); // a scan cut short still keeps what it read
+        } else if (!_disposed) {
+          notifyListeners();
+        }
       }
     }
-    for (final MapEntry(key: k, value: a) in groups.entries) {
-      final votes = spellings[k]!.entries.toList()..sort((x, y) => y.value.compareTo(x.value));
-      a.name = votes.first.key;
-    }
-    for (final name in settings.addedArtists[root] ?? const <String>[]) {
-      groups.putIfAbsent(normaliseName(name), () => LibraryArtist(name)..added = true);
-    }
-    artists = groups.values.toList()..sort((a, b) => b.paths.length.compareTo(a.paths.length));
+
+    await Future.wait([for (var i = 0; i < scanParallel; i++) worker()]);
+    cache.keepOnly(byDir.keys.toSet());
+    await cache.save(root);
     scanProgress = null;
+    publish();
     unawaited(refreshCompletion());
-    if (!_disposed) notifyListeners();
   }
 
   // ---- bubbles and the radial discography (tk-1cab) ---------------------

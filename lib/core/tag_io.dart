@@ -147,7 +147,7 @@ TrackInfo readTrackInfo(String path, {bool withCover = true}) {
         albumArtist = raw.bandOrOrchestra;
         year = raw.year ?? raw.originalReleaseYear;
       }
-      extras = id3Extras(_prefix(file, 4 << 20));
+      extras = id3Extras(_id3Tag(file));
     } else if (isOgg(path)) {
       try {
         final c = readOggComments(file.readAsBytesSync());
@@ -283,6 +283,25 @@ String rawFieldDump(String path, String label) {
     return '${extensionOf(path)}, $tag, ${f.lengthSync()} bytes';
   } catch (e) {
     return 'unreadable: $e';
+  }
+}
+
+/// The ID3v2 tag at the start of an MP3, and nothing more: its header says
+/// how long it is. Reading a fixed 4 MB here pulled in most of every song,
+/// which on a phone's shared storage was what made a library scan take hours
+/// (tk-328d). A tag over 4 MB is left unread, as before.
+Uint8List _id3Tag(File f) {
+  final raf = f.openSync();
+  try {
+    final head = raf.readSync(10);
+    if (!hasId3v2(head)) return head;
+    final footer = head[5] & 0x10 != 0 ? 10 : 0;
+    final want = 10 + readSyncsafe(head, 6) + footer;
+    if (want > 4 << 20) return head;
+    raf.setPositionSync(0);
+    return raf.readSync(want);
+  } finally {
+    raf.closeSync();
   }
 }
 
