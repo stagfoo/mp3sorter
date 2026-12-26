@@ -61,6 +61,8 @@ Future<String> _fingerprintPcm(Uint8List pcm, int rate) => Isolate.run(() {
 
 Future<FolderContext> _loadContext(FolderJob job) =>
     Isolate.run(() => loadFolderContext(job));
+Future<Map<String, String?>> _signatures(List<String> dirs) =>
+    Isolate.run(() => folderSignatures(dirs));
 Future<List<TrackInfo>> _readTracks(List<String> paths) => Isolate.run(
   () => [for (final p in paths) readTrackInfo(p, withCover: false)],
 );
@@ -856,7 +858,7 @@ class Tagger extends ChangeNotifier {
     const chunk = 64;
     for (var i = 0; i < dirs.length && !_disposed; i += chunk) {
       final part = dirs.sublist(i, i + chunk > dirs.length ? dirs.length : i + chunk);
-      sigs.addAll(await Isolate.run(() => folderSignatures(part)));
+      sigs.addAll(await _signatures(part));
     }
     var done = 0;
     final todo = <String>[];
