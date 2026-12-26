@@ -28,7 +28,8 @@ abstract final class CritterMood {
 /// transparent WebP (tool/state_critters.mjs). Like the web element, it takes
 /// [size] as the standing critter's height and lays out to that box; the room
 /// the move needs hangs over the box's edges. With animations off it shows the
-/// state's still. A mood with no render falls back to the flat SfCritter.
+/// state's still. A mood with no render of its own plays the idle one: the
+/// critter is always the 3D one (stagfoo-design's mascot rule; never 2D).
 class Critter3D extends StatelessWidget {
   const Critter3D({super.key, required this.mood, this.size = 110});
 
@@ -37,10 +38,7 @@ class Critter3D extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final clip = critterClips[mood];
-    if (clip == null) {
-      return SfCritter(name: critterName, mood: mood, size: size);
-    }
+    final clip = critterClips[mood] ?? critterClips[CritterMood.idle]!;
     final still = MediaQuery.maybeDisableAnimationsOf(context) == true;
     final k = size / clip.rest.height;
     return Semantics(
